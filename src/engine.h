@@ -40,7 +40,17 @@ public:
     virtual ~Engine() = default;
 
     virtual int n_vocab() const = 0;   // number of logits (unpadded vocabulary)
+    virtual int n_embd() const = 0;    // width of an input embedding
     virtual int max_ctx() const = 0;
+
+    // Images.  A token id below zero stands for one row of an image embedding (as the image encoder produces it,
+    // vision.h) that was registered with set_image(); the prompt cache compares these ids like any other token,
+    // so an image id must never be reused for different content.  Both calls may be made from any thread.
+    static const int kMaxImages = 262144, kMaxImageRows = 8192;
+    static int32_t image_token(int image, int row) { return -1 - (image * kMaxImageRows + row); }
+    static bool is_image_token(int32_t t) { return t < 0; }
+    virtual void set_image(int image, std::vector<float> rows) = 0;    // rows.size() / n_embd() rows
+    virtual void drop_image(int image) = 0;                            // tokens of the image must not be evaluated after this
 
     // Make the model state correspond to exactly `tokens` (must be non-empty), reusing the longest
     // prefix shared with the current state.  `progress(done, total)` is called between batches with

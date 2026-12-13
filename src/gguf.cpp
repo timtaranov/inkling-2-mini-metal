@@ -196,6 +196,13 @@ const std::vector<std::string> & GGUF::str_array(const std::string & key) const 
     throw std::runtime_error("gguf: key is not a string array: " + key);
 }
 
+std::vector<double> GGUF::f64_array(const std::string & key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) throw std::runtime_error("gguf: missing key " + key);
+    if (auto p = std::get_if<std::vector<double>>(&it->second.v)) return *p;
+    throw std::runtime_error("gguf: key " + key + " is not a float array");
+}
+
 std::vector<int64_t> GGUF::int_array(const std::string & key) const {
     const auto & v = need(kv_, key).v;
     if (auto p = std::get_if<std::vector<int64_t>>(&v)) return *p;

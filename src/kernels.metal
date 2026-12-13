@@ -97,9 +97,15 @@ kernel void k_gemm_moe(constant MoeArgs & a, device const half * Xg, device cons
 
 struct EmbedArgs { uint N; float eps; };
 
+// a token id below zero is an image row: img[n] is its embedding, used as it is (no normalisation)
 kernel void k_embed(constant EmbedArgs & a, device const int * tok, device const half * emb, device const float * w,
-                    device float * cur, uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_threadgroup]]) {
+                    device const float * img, device float * cur,
+                    uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_threadgroup]]) {
     const uint n = tg.x;
+    if (tok[n] < 0) {
+        for (uint i = ti; i < D; i += SW) cur[(ulong) n * D + i] = img[(ulong) n * D + i];
+        return;
+    }
     device const half * e = emb + (ulong) tok[n] * D;
     float ss = 0;
     for (uint i = ti; i < D; i += SW) { const float v = e[i]; ss += v * v; }

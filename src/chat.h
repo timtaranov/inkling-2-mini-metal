@@ -27,9 +27,11 @@ struct ChatError : std::runtime_error {
 // One span of the rendered prompt.  `is_input` marks text that came from the request (message
 // content, names, tool JSON) as opposed to template literals; input spans should be tokenized with
 // parse_special=false so that user text cannot forge control tokens.
+// `image` marks the placeholder token of an image: it points at the content part of the request it stands for.
 struct PromptPart {
     std::string text;
     bool is_input = false;
+    const ojson * image = nullptr;
 };
 
 // Renders {messages, tools, reasoning_effort} exactly like the GGUF's tokenizer.chat_template under

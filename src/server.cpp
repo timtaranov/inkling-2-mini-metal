@@ -5,6 +5,7 @@
 #include "gguf.h"
 #include "sampler.h"
 #include "tokenizer.h"
+#include "vision.h"
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <csignal>
 #include <cstdio>
 #include <ctime>
@@ -151,6 +153,13 @@ private:
 // generation
 // ---------------------------------------------------------------------------------------------
 
+// An image of a request after encoding: the engine holds its embedding under `id`.
+struct LoadedImage {
+    int id = 0;
+    int n_tokens = 0;
+    uint64_t h1 = 0, h2 = 0;         // hash of the image file
+};
+
 struct Context {
     Engine & engine;
     Tokenizer & tok;
@@ -160,10 +169,18 @@ struct Context {
     int n_vocab;
     int max_ctx;
     int32_t eos;
+    Vision * vision = nullptr;       // image encoder, or null
+    // Encoded images, most recently used first.  A request holds a reference to each of its images until it is
+    // done; an image is only forgotten when no request holds it.  Ids are never reused for other content (the
+    // engine's prompt cache compares them), except after a full reset.
+    std::mutex image_mutex;
+    std::list<std::shared_ptr<LoadedImage>> images;
+    int next_image_id = 0;
 };
 
 struct GenParams {
     std::vector<int32_t> prompt;
+    std::vector<std::shared_ptr<LoadedImage>> images;   // keeps the images of the prompt loaded
     SamplerParams sampling;
     int max_tokens = -1;             // -1: until EOS / context limit
     std::vector<std::string> stop;
@@ -439,29 +456,140 @@ void check_context(const Context & ctx, GenParams & gp) {
     if (gp.max_tokens > 0 && n + gp.max_tokens > ctx.max_ctx) gp.max_tokens = (int) (ctx.max_ctx - n);
 }
 
-// The template can render an image placeholder, but this server has no vision encoder.
-void reject_media(const ojson & body) {
-    auto msgs = body.find("messages");
-    if (msgs == body.end() || !msgs->is_array()) return;
-    for (const auto & m : *msgs) {
-        if (!m.is_object()) continue;
-        auto c = m.find("content");
-        if (c == m.end() || !c->is_array()) continue;
-        for (const auto & part : *c) {
-            if (!part.is_object()) continue;
-            auto t = part.find("type");
-            if (t == part.end() || !t->is_string()) continue;
-            const std::string & type = t->get_ref<const std::string &>();
-            if (type == "image" || type == "input_image" || type == "image_url") bad_request("image input is not supported by this server");
+// ---------------------------------------------------------------------------------------------
+// images
+// ---------------------------------------------------------------------------------------------
+
+std::string base64_decode(std::string_view in) {
+    std::string out;
+    out.reserve(in.size() / 4 * 3);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char c : in) {
+        int v;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+' || c == '-') v = 62;
+        else if (c == '/' || c == '_') v = 63;
+        else if (c == '=' || c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
+        else bad_request("invalid base64 image data");
+        acc = (acc << 6) | (uint32_t) v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back((char) ((acc >> bits) & 0xFF));
         }
+    }
+    return out;
+}
+
+// The bytes of the image file of a content part.  Accepted forms:
+//   {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}   (OpenAI chat)
+//   {"type": "input_image", "image_url": "data:..."}                           (OpenAI responses)
+//   {"type": "image", "source": {"type": "base64", "data": "..."}}             (Anthropic)
+//   {"type": "image", "url" | "image" | "data": "data:... or bare base64"}
+std::string image_bytes(const ojson & part) {
+    const ojson * src = nullptr;
+    bool bare = false;     // bare base64 allowed (no data: prefix)
+    if (auto it = part.find("image_url"); it != part.end()) {
+        if (it->is_string()) src = &*it;
+        else if (it->is_object()) { if (auto u = it->find("url"); u != it->end() && u->is_string()) src = &*u; }
+    }
+    if (!src) if (auto it = part.find("source"); it != part.end() && it->is_object()) {
+        if (auto d = it->find("data"); d != it->end() && d->is_string()) { src = &*d; bare = true; }
+        else if (auto u = it->find("url"); u != it->end() && u->is_string()) src = &*u;
+    }
+    if (!src) for (const char * key : {"url", "image", "data"}) {
+        auto it = part.find(key);
+        if (it != part.end() && it->is_string()) { src = &*it; bare = true; break; }
+    }
+    if (!src) bad_request("an image part needs an image_url with a data: URL (base64)");
+    std::string_view s = src->get_ref<const std::string &>();
+    if (s.substr(0, 5) == "data:") {
+        const size_t comma = s.find(',');
+        if (comma == std::string_view::npos || s.substr(0, comma).find(";base64") == std::string_view::npos)
+            bad_request("image data: URLs must be base64-encoded");
+        s = s.substr(comma + 1);
+    } else if (!bare || s.find("://") != std::string_view::npos) {
+        bad_request("only data: URLs (base64) are supported for images; this server does not fetch remote images");
+    }
+    std::string bytes = base64_decode(s);
+    if (bytes.empty()) bad_request("empty image data");
+    return bytes;
+}
+
+void hash_bytes(const std::string & b, uint64_t & h1, uint64_t & h2) {
+    h1 = 1469598103934665603ull;                 // FNV-1a
+    h2 = 0x9E3779B97F4A7C15ull ^ b.size();       // a second, independent mix
+    for (unsigned char c : b) {
+        h1 = (h1 ^ c) * 1099511628211ull;
+        h2 = (h2 + c) * 0xFF51AFD7ED558CCDull;
+        h2 ^= h2 >> 29;
     }
 }
 
-std::vector<int32_t> tokenize_parts(const Tokenizer & tok, const std::vector<PromptPart> & parts) {
+// Encode an image (or find it among the encoded ones) and hand its embedding to the engine.
+std::shared_ptr<LoadedImage> load_image(Context & ctx, const ojson & part) {
+    if (!ctx.vision) bad_request("image input needs the image encoder: start the server with --mmproj FILE");
+    const std::string bytes = image_bytes(part);
+    uint64_t h1, h2;
+    hash_bytes(bytes, h1, h2);
+    std::lock_guard<std::mutex> lk(ctx.image_mutex);
+    for (auto it = ctx.images.begin(); it != ctx.images.end(); ++it)
+        if ((*it)->h1 == h1 && (*it)->h2 == h2) {
+            ctx.images.splice(ctx.images.begin(), ctx.images, it);
+            return ctx.images.front();
+        }
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgb;
+    try {
+        rgb = ctx.vision->decode((const uint8_t *) bytes.data(), bytes.size(), &w, &h);
+    } catch (const std::exception & e) {
+        bad_request(std::string("image: ") + e.what());
+    }
+    ImageEmbedding emb = ctx.vision->encode(rgb.data(), w, h);
+    if (emb.dim != ctx.engine.n_embd()) throw std::runtime_error("the image encoder does not match this model");
+    if (ctx.next_image_id >= Engine::kMaxImages) {
+        // out of ids: start over with an empty engine (requests that are waiting with images fail)
+        std::lock_guard<std::timed_mutex> el(ctx.engine_mutex);
+        ctx.engine.reset();
+        for (auto & im : ctx.images) ctx.engine.drop_image(im->id);
+        ctx.images.clear();
+        ctx.next_image_id = 0;
+    }
+    auto im = std::make_shared<LoadedImage>();
+    im->id = ctx.next_image_id++;
+    im->n_tokens = emb.nx * emb.ny;
+    im->h1 = h1; im->h2 = h2;
+    ctx.engine.set_image(im->id, std::move(emb.data));
+    ctx.images.push_front(im);
+    // forget the least recently used images that no request is using
+    size_t n = ctx.images.size();
+    for (auto it = ctx.images.end(); n > (size_t) std::max(1, ctx.opt.image_cache) && it != ctx.images.begin();) {
+        --it;
+        if (it->use_count() == 1) {
+            ctx.engine.drop_image((*it)->id);
+            it = ctx.images.erase(it);
+            --n;
+        }
+    }
+    return im;
+}
+
+// Prompt parts -> token ids.  With `gp`, image placeholders become the rows of the encoded image (and the image
+// is kept loaded for the request); without it they stay one placeholder token each.
+std::vector<int32_t> tokenize_parts(Context & ctx, const std::vector<PromptPart> & parts, GenParams * gp) {
     std::vector<int32_t> ids;
     for (const auto & p : parts) {
+        if (p.image && gp) {
+            std::shared_ptr<LoadedImage> im = load_image(ctx, *p.image);
+            for (int r = 0; r < im->n_tokens; ++r) ids.push_back(Engine::image_token(im->id, r));
+            gp->images.push_back(std::move(im));
+            continue;
+        }
         // request-derived text must not be able to forge control tokens
-        std::vector<int32_t> piece = tok.encode(p.text, /*parse_special=*/!p.is_input);
+        std::vector<int32_t> piece = ctx.tok.encode(p.text, /*parse_special=*/!p.is_input);
         ids.insert(ids.end(), piece.begin(), piece.end());
     }
     return ids;
@@ -471,7 +599,6 @@ std::vector<PromptPart> prepare_chat(ojson & body, bool & parse_tools) {
     auto msgs = body.find("messages");
     if (msgs == body.end() || !msgs->is_array()) bad_request("'messages' must be an array");
     parse_tools = canonicalize_chat_request(body);
-    reject_media(body);
     return render_chat_parts(body);
 }
 
@@ -653,7 +780,7 @@ void handle_chat(Context & ctx, const httplib::Request & req, httplib::Response 
     auto gp = std::make_shared<GenParams>();
     parse_common(ctx, body, *gp);
     gp->chat = true;
-    gp->prompt = tokenize_parts(ctx.tok, prepare_chat(body, gp->parse_tools));
+    gp->prompt = tokenize_parts(ctx, prepare_chat(body, gp->parse_tools), gp.get());
     if (get_bool(body, "logprobs", false)) {
         int64_t n = 0;
         get_int(body, "top_logprobs", n);
@@ -726,7 +853,7 @@ void handle_apply_template(Context & ctx, const httplib::Request & req, httplib:
     std::string prompt;
     for (const auto & p : parts) prompt += p.text;
     ojson out = ojson{{"prompt", prompt}};
-    if (get_bool(body, "tokenize", false)) out["tokens"] = tokenize_parts(ctx.tok, parts);
+    if (get_bool(body, "tokenize", false)) out["tokens"] = tokenize_parts(ctx, parts, nullptr);
     set_json(res, out);
 }
 
@@ -739,8 +866,8 @@ void on_signal(int) {
 
 }  // namespace
 
-int run_server(Engine & engine, Tokenizer & tokenizer, const GGUF & gguf, const ServerOptions & options) {
-    Context ctx{engine, tokenizer, options, SamplerParams::from_gguf(gguf), {}, engine.n_vocab(), engine.max_ctx(), tokenizer.eos_id()};
+int run_server(Engine & engine, Tokenizer & tokenizer, const GGUF & gguf, const ServerOptions & options, Vision * vision) {
+    Context ctx{engine, tokenizer, options, SamplerParams::from_gguf(gguf), {}, engine.n_vocab(), engine.max_ctx(), tokenizer.eos_id(), vision, {}, {}, 0};
 
     httplib::Server svr;
     svr.new_task_queue = [] { return new httplib::ThreadPool(32); };   // queued requests each hold a thread

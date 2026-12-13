@@ -25,17 +25,20 @@ same weights llama.cpp does roughly 300–870 and 36–48.
 git clone https://github.com/timtaranov/inkling-2-mini-metal && cd inkling-2-mini-metal
 make                                              # builds ./inkling-server
 
-mkdir -p models                                   # put the two files here:
+mkdir -p models                                   # put these files here:
 #   Inkling-2-Mini-UD-Q4_K_XL.gguf     the model   (https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
 #   dspark-Inkling-2-Mini-Q8_0.gguf    its DSpark draft model, 0.5 GB
+#   Inkling-2-Mini-mmproj-BF16.gguf    its image encoder, 0.6 GB
 
 ./inkling-server --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --low-mem \
-                 --draft-model models/dspark-Inkling-2-Mini-Q8_0.gguf
+                 --draft-model models/dspark-Inkling-2-Mini-Q8_0.gguf \
+                 --mmproj models/Inkling-2-Mini-mmproj-BF16.gguf
 ```
 
 The draft model is optional but recommended: it makes generation 1.2–1.6x faster (more on output
 that repeats code, and more at long context) without changing the output distribution. Leave
-`--draft-model` out to run without it.
+`--draft-model` out to run without it. The image encoder is optional too: `--mmproj` lets chat
+requests carry images (see [Images](#images)); without it the server is text-only.
 
 ```sh
 curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -44,6 +47,25 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 ```
 
 Any OpenAI-compatible client works with base URL `http://127.0.0.1:8080/v1` and any API key.
+
+### Images
+
+Start the server with the model's image encoder (`--mmproj models/Inkling-2-Mini-mmproj-BF16.gguf`,
+0.6 GB; the Q8_0 and F16 variants load too) and send images as base64 `data:` URLs in the usual
+OpenAI form:
+
+```json
+{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
+  {"type": "text", "text": "What is in this picture?"}]}
+```
+
+Anthropic-style parts (`{"type": "image", "source": {"type": "base64", "data": "..."}}`) are
+accepted as well. Any format macOS can decode works (JPEG, PNG, HEIC, WebP, …). An image costs
+one token per 40 × 40 pixels, so 208 tokens for 640 × 488; images above `--image-max-tokens`
+(default 1024, about 1280 × 1280) are scaled down first. Encoding takes 22 ms for 208 tokens and
+about 0.2 s for 1,000; after that the image is part of the cached conversation, so follow-up
+turns do not pay for it again.
 
 Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
 `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. One request runs at a
@@ -83,6 +105,8 @@ measured 31 GB at 116K tokens, 33 GB with a draft model).
 | `--draft-model PATH` | none | DSpark draft model (recommended): faster generation through verified drafts, same output distribution |
 | `--draft N` | 7 with a draft model, else 0 | Max tokens drafted per pass (0–7) |
 | `--kv8` | off | 8-bit attention cache for generation: faster at long context, slightly approximate |
+| `--mmproj PATH` | none | Image encoder of the model: accept images in chat requests |
+| `--image-max-tokens N` | 1024 | Scale larger images down to N tokens (1–4096); more tokens keep more detail |
 | `--precise` | off | 16-bit weights at generation instead of 8-bit copies (only matters for Q8_K_XL) |
 | `--ctx N` | 262144 | Context limit in tokens |
 | `--batch N` | 4096 | Prompt-processing batch size |
@@ -128,7 +152,9 @@ first token (0.55 s with `--low-mem`).
 
 ## Limitations
 
-- One model architecture, one request at a time, text only.
+- One model architecture, one request at a time. Text and images only: no audio or video.
+- Images must be sent inline (base64); remote URLs are refused. EXIF rotation is not applied.
+  Very large settings of `--image-max-tokens` are slow to encode (4 s for 4,000 tokens).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
 - Default generation is not bit-exact for Q8_K_XL (8-bit copies of its 16-bit tensors;
   `--precise` turns that off). `--kv8` is an approximation. Drafted generation matches
@@ -147,6 +173,8 @@ first token (0.55 s with `--low-mem`).
     mock engine, with no GPU work.
   - `tests/tok_compare.sh` compares the tokenizer with llama.cpp's and so also needs a built
     llama.cpp checkout (`LLAMA_DIR`) and a model file llama.cpp can load (any except Q8_K_XL).
+  - `build/vision-test MMPROJ IMAGE` (built by `make`) runs the image encoder alone and can
+    compare its output with a dump made by `ref/tools/ref_mtmd.cpp`.
   - `build/ink-test` (built by `make`) times the engine and compares logits with reference
     dumps made by `ref/tools/ref_logits.cpp`, which links llama.cpp.
 

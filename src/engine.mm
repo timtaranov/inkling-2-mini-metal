@@ -450,6 +450,9 @@ public:
     ~EngineImpl() override;
 
     int n_vocab() const override { return hp.vocab; }
+    int n_embd() const override { return hp.D; }
+    void set_image(int image, std::vector<float> rows) override;
+    void drop_image(int image) override;
     int max_ctx() const override { return opt.max_ctx; }
     bool set_prompt(const std::vector<int32_t> & tokens, const std::function<bool(int, int)> & progress) override;
     void append(int32_t token) override;
@@ -601,6 +604,11 @@ private:
     id<MTLBuffer> convSt[2];
     int convCur = 0;
     std::vector<int32_t> seq;
+    // image embeddings by id (engine.h); a batch copies the rows it needs into bImg, one per batch row
+    std::mutex imgMu;
+    std::map<int, std::shared_ptr<const std::vector<float>>> images;
+    id<MTLBuffer> bImg;
+    bool stage_images(const int32_t * toks, int N);
 
     // prompt-cache checkpoints.  A checkpoint restores the recurrent state at a position: the conv
     // state of every visit and (if "full") the sliding-window K/V of the last `window` positions.
@@ -2320,16 +2328,51 @@ int EngineImpl::ng_draft(int32_t token, int32_t * out, int maxn) {
     return k;
 }
 
+void EngineImpl::set_image(int image, std::vector<float> rows) {
+    if (image < 0 || image >= kMaxImages || rows.empty() || rows.size() % (size_t) hp.D || rows.size() / (size_t) hp.D > (size_t) kMaxImageRows)
+        throw std::runtime_error("engine: bad image embedding");
+    std::lock_guard<std::mutex> lk(imgMu);
+    images[image] = std::make_shared<const std::vector<float>>(std::move(rows));
+}
+
+void EngineImpl::drop_image(int image) {
+    std::lock_guard<std::mutex> lk(imgMu);
+    images.erase(image);
+}
+
+// Copies the embedding rows of the image tokens of a batch into bImg (row n of the batch -> row n).
+// Returns false when the batch has none.
+bool EngineImpl::stage_images(const int32_t * toks, int N) {
+    bool any = false;
+    for (int n = 0; n < N && !any; ++n) any = is_image_token(toks[n]);
+    if (!any) return false;
+    const size_t D = hp.D;
+    if (!bImg) { flush(true); bImg = new_buf((size_t) NB_ * D * 4, true); }
+    std::lock_guard<std::mutex> lk(imgMu);
+    float * dst = (float *) bImg.contents;
+    for (int n = 0; n < N; ++n) {
+        if (!is_image_token(toks[n])) continue;
+        const int64_t code = -(int64_t) toks[n] - 1;
+        const int image = (int) (code / kMaxImageRows);
+        const size_t row = (size_t) (code % kMaxImageRows);
+        auto it = images.find(image);
+        if (it == images.end() || (row + 1) * D > it->second->size()) throw std::runtime_error("engine: the prompt refers to an image that is not loaded");
+        memcpy(dst + (size_t) n * D, it->second->data() + row * D, D * 4);
+    }
+    return true;
+}
+
 void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantLogits) {
     const size_t D = hp.D, DQ = hp.NH * hp.DH, DKV = hp.NKV * hp.DH;
     const size_t ND4 = (size_t) N * D * 4;
     const size_t nbStride = (size_t) NB_ * D;
     ensure_kv(pos0 + N);
+    const bool hasImg = stage_images(toks, N);
     memcpy(bTok.contents, toks, (size_t) N * 4);
 
     if (profOn) { flush(true); profT = now_s(); }
     EmbedArgs ea{(uint32_t) N, hp.eps};
-    groups("k_embed", ea, {B(bTok), B(bEmb), B(bGlobalSmall, oTokNorm * 4), B(bCur)}, N, 1, 32);
+    groups("k_embed", ea, {B(bTok), B(bEmb), B(bGlobalSmall, oTokNorm * 4), B(hasImg ? bImg : bCur), B(bCur)}, N, 1, 32);
 
     std::vector<uint32_t> blocks;   // NB slots of the mixed block inputs
     const uint32_t bankSlot = 4;
@@ -2560,7 +2603,9 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     int done = 0;
     while (done < total) {
         const int left = total - done;
-        const bool viaDecode = left <= 8;
+        // the last few tokens go one at a time, unless an image row is among them (those need the batch path)
+        bool viaDecode = left <= 8;
+        for (int i = 0; i < left && viaDecode; ++i) viaDecode = !is_image_token(tokens[start + done + i]);
         const int n = viaDecode ? 1 : std::min(NB_, left);
         const bool last = done + n == total;
         const double tb = now_s();
@@ -2589,6 +2634,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
 
 void EngineImpl::append(int32_t token) {
     if ((int) seq.size() >= opt.max_ctx) throw std::runtime_error("engine: context is full");
+    if (token < 0 || token >= hp.vocab) throw std::runtime_error("engine: append() takes vocabulary tokens only");
     touch_use();
     const int pos = (int) seq.size();
     // a verified draft: its logits are already there
@@ -2621,6 +2667,8 @@ void EngineImpl::append(int32_t token) {
         // INK_FORCE_MINI=n: timing aid, always run an n-token pass (drafts copied from earlier text)
         static const int forceMini = getenv("INK_FORCE_MINI") ? atoi(getenv("INK_FORCE_MINI")) : 0;
         if (forceMini > 0 && opt.draft > 0 && pos > 200) { n = forceMini; for (int i = 1; i < n; ++i) toks[i] = seq[pos - 150 + i]; }
+        // drafts copied from the context stop at an image row
+        for (int i = 1; i < n; ++i) if (is_image_token(toks[i])) { n = i; break; }
         if (n > 1) {
             forward_mini(toks, n, pos);
             specPos = pos; specN = n; specRow = 0;
