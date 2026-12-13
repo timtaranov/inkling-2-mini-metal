@@ -1,7 +1,11 @@
 // Developer tool: run the engine on a token-id file, compare logits with a reference dump, time it.
 //   ink-test MODEL TOKENS [--ref FILE] [--greedy N] [--batch N] [--repeat N] [--split K]
+// Image prompts: ink-test MODEL - --mtmd-ref DUMP [--mmproj FILE --image FILE.ppm] [--greedy N]
+//   takes the token layout from a dump of ref/tools/ref_mtmd.cpp and compares logits and greedy tokens with it;
+//   the image rows come from our encoder, or without --mmproj from the dump (which tests the engine alone).
 #include "engine.h"
 #include "gguf.h"
+#include "vision.h"
 
 #include <algorithm>
 #include <chrono>
@@ -32,6 +36,7 @@ static void compare(const float * a, const float * b, int n, const char * what) 
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s model.gguf tokens.txt [--ref f] [--greedy n] [--batch n] [--repeat n] [--split k]\n", argv[0]); return 1; }
     std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, cachetest = false, q8 = true; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0; bool lowmem = false, kv8 = false; int draft = 0; std::string dmodel;
+    std::string mtmdRef, mmproj, image;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ref") ref = argv[++i];
@@ -52,6 +57,9 @@ int main(int argc, char ** argv) {
         else if (a == "--tf-dump") tfdump = argv[++i];
         else if (a == "--tf-ref") tfref = argv[++i];
         else if (a == "--tf-n") tfn = atoi(argv[++i]);
+        else if (a == "--mtmd-ref") mtmdRef = argv[++i];
+        else if (a == "--mmproj") mmproj = argv[++i];
+        else if (a == "--image") image = argv[++i];
     }
     std::vector<int32_t> toks; { std::ifstream f(argv[2]); long long t; while (f >> t) toks.push_back((int32_t) t); }
     try {
@@ -61,6 +69,59 @@ int main(int argc, char ** argv) {
         auto eng = ink::Engine::create(gguf, opt);
         printf("load: %.2fs, %zu prompt tokens\n", now_s() - t0, toks.size());
         const int nv = eng->n_vocab();
+
+        if (!mtmdRef.empty()) {
+            FILE * f = fopen(mtmdRef.c_str(), "rb"); int32_t nch = 0;
+            if (!f || fread(&nch, 4, 1, f) != 1) { fprintf(stderr, "bad mtmd ref\n"); return 1; }
+            std::vector<int32_t> p; int nImg = 0;
+            for (int c = 0; c < nch; ++c) {
+                int32_t hdr[2]; if (fread(hdr, 4, 2, f) != 2) return 1;
+                if (hdr[0] == 0) {
+                    std::vector<int32_t> t(hdr[1]); if (fread(t.data(), 4, t.size(), f) != t.size()) return 1;
+                    p.insert(p.end(), t.begin(), t.end());
+                    continue;
+                }
+                int32_t dim; if (fread(&dim, 4, 1, f) != 1) return 1;
+                std::vector<float> rows((size_t) hdr[1] * dim);
+                if (fread(rows.data(), 4, rows.size(), f) != rows.size()) return 1;
+                if (!mmproj.empty()) {
+                    std::ifstream im(image, std::ios::binary); std::string magic; int w = 0, h = 0, maxv = 0;
+                    im >> magic >> w >> h >> maxv; im.get();
+                    std::vector<uint8_t> rgb((size_t) w * h * 3); im.read((char *) rgb.data(), (std::streamsize) rgb.size());
+                    ink::VisionOptions vo; vo.verbose = true;
+                    ink::ImageEmbedding e = ink::Vision::create(mmproj, vo)->encode(rgb.data(), w, h);
+                    if (e.data.size() != rows.size()) { fprintf(stderr, "image tokens differ from the reference\n"); return 1; }
+                    rows = std::move(e.data);
+                }
+                eng->set_image(nImg, std::move(rows));
+                for (int r = 0; r < hdr[1]; ++r) p.push_back(ink::Engine::image_token(nImg, r));
+                ++nImg;
+            }
+            int32_t rv = 0; if (fread(&rv, 4, 1, f) != 1 || rv != nv) { fprintf(stderr, "the dump has no logits\n"); return 1; }
+            std::vector<float> rl(nv); if (fread(rl.data(), 4, nv, f) != (size_t) nv) return 1;
+            int32_t ng = 0; std::vector<int32_t> rg;
+            if (fread(&ng, 4, 1, f) == 1 && ng > 0) { rg.resize(ng); if (fread(rg.data(), 4, ng, f) != (size_t) ng) return 1; }
+            fclose(f);
+            eng->set_prompt(p);
+            auto tm = eng->timings();
+            printf("prompt: %d tokens (%d images) in %.1f ms\n", tm.prompt_tokens, nImg, tm.prompt_ms);
+            compare(eng->logits(), rl.data(), nv, "last");
+            std::vector<int32_t> gen;
+            for (int g = 0; g < greedy; ++g) {
+                const float * l = eng->logits();
+                gen.push_back((int32_t) (std::max_element(l, l + nv) - l));
+                eng->append(gen.back());
+            }
+            size_t same = 0; while (same < gen.size() && same < rg.size() && gen[same] == rg[same]) ++same;
+            if (greedy) {
+                printf(" ours:"); for (auto t : gen) printf(" %d", t); printf("\n");
+                printf(" matching prefix: %zu / %zu\n", same, std::min(gen.size(), rg.size()));
+            }
+            // the same prompt again must come from the cache, and a fresh evaluation must agree
+            eng->set_prompt(p);
+            printf("again: %d evaluated, %d cached\n", eng->timings().prompt_tokens, eng->timings().prompt_cached);
+            return 0;
+        }
 
         std::vector<float> refAll; int refPos = 0, refV = 0; std::vector<int32_t> refGen; std::vector<float> refLast;
         if (!ref.empty()) {

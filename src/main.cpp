@@ -2,6 +2,7 @@
 #include "engine.h"
 #include "gguf.h"
 #include "server.h"
+#include "vision.h"
 #include "tokenizer.h"
 
 #include <climits>
@@ -60,6 +61,11 @@ void usage(const char * prog, const std::string & default_model) {
            "                   at long context and on output that repeats code; same output distribution\n"
            "  --draft N        max tokens drafted per pass, 0-7 (default 7 with --draft-model, else 0).  Without\n"
            "                   a draft model, drafts are copied from the context (experimental, little gain)\n"
+           "  --mmproj PATH    image encoder of the model (e.g. Inkling-2-Mini-mmproj-BF16.gguf): accept images in\n"
+           "                   chat requests.  Without it: $INKLING_MMPROJ, else image input is refused\n"
+           "  --image-max-tokens N\n"
+           "                   larger images are scaled down to at most N tokens, 1-4096 (default 1024; one token\n"
+           "                   covers 40 x 40 pixels)\n"
            "  --keep-wired S   keep GPU memory wired for S seconds after the last request, 0 = forever\n"
            "                   (default: 1800; the first request after that pays ~0.5 s to re-map)\n"
            "  --keep-warm S    keep the GPU out of its idle power state for S seconds after the last\n"
@@ -88,6 +94,8 @@ int main(int argc, char ** argv) {
     bool draft_given = false;   // --draft N was passed (so --draft 0 with a draft model means no drafting)
     ink::EngineOptions eopt;
     ink::ServerOptions sopt;
+    ink::VisionOptions vopt;
+    std::string mmproj;
 
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
@@ -136,6 +144,11 @@ int main(int argc, char ** argv) {
             int_value(eopt.draft, 0);
             if (eopt.draft > 7) eopt.draft = 7;
             draft_given = true;
+        } else if (arg == "--mmproj") {
+            mmproj = value();
+        } else if (arg == "--image-max-tokens") {
+            int_value(vopt.max_tokens, 1);
+            if (vopt.max_tokens > 4096) vopt.max_tokens = 4096;
         } else if (arg == "--precise") {
             eopt.q8 = false;
         } else if (arg == "--alias") {
@@ -145,6 +158,7 @@ int main(int argc, char ** argv) {
         } else if (arg == "--verbose" || arg == "-v") {
             eopt.verbose = true;
             sopt.verbose = true;
+            vopt.verbose = true;
         } else {
             fprintf(stderr, "error: unknown argument: %s\n\n", arg.c_str());
             usage(argv[0], default_model);
@@ -168,6 +182,14 @@ int main(int argc, char ** argv) {
     if (model.empty() || access(model.c_str(), R_OK) != 0) {
         if (model.empty()) fprintf(stderr, "error: no model file given\n\n%s", MODEL_HINT);
         else fprintf(stderr, "error: cannot read model file %s\n\n%s", model.c_str(), MODEL_HINT);
+        return 1;
+    }
+    if (mmproj.empty()) {
+        const char * env = getenv("INKLING_MMPROJ");
+        if (env && *env) mmproj = env;
+    }
+    if (!mmproj.empty() && access(mmproj.c_str(), R_OK) != 0) {
+        fprintf(stderr, "error: cannot read image encoder file %s\n", mmproj.c_str());
         return 1;
     }
     if (!eopt.draft_model.empty() && access(eopt.draft_model.c_str(), R_OK) != 0) {
@@ -202,8 +224,16 @@ int main(int argc, char ** argv) {
         }
         ink::Tokenizer tokenizer(gguf);
         std::unique_ptr<ink::Engine> engine = ink::Engine::create(gguf, eopt);
-        fprintf(stderr, "model ready: vocab %d, context %d tokens\n", engine->n_vocab(), engine->max_ctx());
-        return ink::run_server(*engine, tokenizer, gguf, sopt);
+        std::unique_ptr<ink::Vision> vision;
+        if (!mmproj.empty()) {
+            vision = ink::Vision::create(mmproj, vopt);
+            if (vision->dim() != engine->n_embd()) {
+                fprintf(stderr, "error: the image encoder %s does not match this model (width %d, model %d)\n", mmproj.c_str(), vision->dim(), engine->n_embd());
+                return 1;
+            }
+        }
+        fprintf(stderr, "model ready: vocab %d, context %d tokens%s\n", engine->n_vocab(), engine->max_ctx(), vision ? ", image input on" : "");
+        return ink::run_server(*engine, tokenizer, gguf, sopt, vision.get());
     } catch (const std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

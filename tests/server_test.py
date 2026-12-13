@@ -542,6 +542,70 @@ def test_tokenize_detokenize(srv, small):
         assert st == 400 and body["error"]["code"] == 400, (path, bad, st, body)
 
 
+def _img(w, h, salt=""):
+    """An "image" the mock encoder understands (40 x 40 pixels per token), as a data URL."""
+    import base64
+    return "data:image/png;base64," + base64.b64encode(f"MOCKIMG {w}x{h} {salt}".encode()).decode()
+
+
+def test_images(srv, small):
+    tag = str(time.time())
+    text = {"type": "text", "text": "describe " + script(text_msg("a picture")) + tag}
+    def part(url):
+        return {"type": "image_url", "image_url": {"url": url}}
+
+    st, plain, _ = chat(srv, [text])
+    assert st == 200, plain
+    st, a, _ = chat(srv, [part(_img(80, 120, tag)), text])
+    assert st == 200 and a["choices"][0]["message"]["content"] == "a picture", a
+    n = a["usage"]["prompt_tokens"]
+    assert n == plain["usage"]["prompt_tokens"] + 3 + 6, (n, plain["usage"])      # an image is a message of its own: 3 markers + 2 x 3 image tokens
+
+    # the same image again: everything but the last token comes from the cache
+    st, b, _ = chat(srv, [part(_img(80, 120, tag)), text])
+    assert b["usage"]["prompt_tokens"] == n and b["usage"]["prompt_tokens_details"]["cached_tokens"] == n - 1, b["usage"]
+    # another image of the same size: the cache must not be reused past the start of the image
+    st, c, _ = chat(srv, [part(_img(80, 120, tag + "other")), text])
+    assert c["usage"]["prompt_tokens"] == n and c["usage"]["prompt_tokens_details"]["cached_tokens"] < n - 6, c["usage"]
+    # ... and the first one is still recognised afterwards
+    st, d, _ = chat(srv, [part(_img(80, 120, tag)), text])
+    assert d["usage"]["prompt_tokens"] == n, d["usage"]
+
+    # other spellings of an image part, and two images in one message
+    b64 = _img(40, 40, tag).split(",", 1)[1]
+    for p in ({"type": "image_url", "image_url": _img(40, 40, tag)},
+              {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+              {"type": "input_image", "image_url": _img(40, 40, tag)}):
+        st, e, _ = chat(srv, [p, text])
+        assert st == 200 and e["usage"]["prompt_tokens"] == plain["usage"]["prompt_tokens"] + 4, (p, e)
+    st, f, _ = chat(srv, [part(_img(80, 120, tag)), text, part(_img(40, 80, tag))])
+    assert st == 200 and f["usage"]["prompt_tokens"] == plain["usage"]["prompt_tokens"] + 9 + 5, f
+
+    # a follow-up turn keeps the image in the cached prefix
+    msgs = [{"role": "user", "content": [part(_img(80, 120, tag)), text]}, {"role": "assistant", "content": "a picture"},
+            {"role": "user", "content": "and now? " + script(text_msg("still a picture"))}]
+    st, g, _ = srv.post("/v1/chat/completions", {"messages": msgs})
+    assert st == 200 and g["choices"][0]["message"]["content"] == "still a picture", g
+    assert g["usage"]["prompt_tokens_details"]["cached_tokens"] >= 8, g["usage"]
+
+    # streaming works the same way
+    st, events, done = srv.stream("/v1/chat/completions", {"messages": [{"role": "user", "content": [part(_img(80, 120, tag)), text]}], "stream": True})
+    assert st == 200 and done and collect(events)["content"] == "a picture", events
+
+    st, t, _ = srv.post("/apply-template", {"messages": [{"role": "user", "content": [part(_img(80, 120, tag)), text]}]})
+    assert st == 200 and "<|content_image|>" in t["prompt"], t
+
+    def bad(server, p, contains):
+        st, out, _ = chat(server, [p, text])
+        assert st == 400 and contains in out["error"]["message"], (p, st, out)
+    bad(srv, part("https://example.com/cat.png"), "data:")
+    bad(srv, part("data:image/png;base64,!!!!"), "base64")
+    bad(srv, part("data:image/png;base64," + "QUJD"), "decode")
+    bad(srv, {"type": "image_url"}, "image")
+    bad(small, part(_img(80, 120)), "--mmproj")
+    assert srv.alive() and small.alive()
+
+
 def test_errors(srv, small):
     def expect(status, path, body, contains=None, method="POST", raw=None):
         st, out, _ = srv.request(method, path, raw if raw is not None else body)
@@ -752,7 +816,7 @@ def main():
         sys.exit(f"model not found: {MODEL}\nset INKLING_MODEL to any Inkling 2 Mini GGUF file (only its vocabulary is used)")
 
     long_script = M + TEXT + " ".join(f"t{i}" for i in range(150))
-    srv = Server("main")
+    srv = Server("main", ["--mmproj", MODEL])   # the mock image encoder ignores the file
     small = Server("small", ["--ctx", "128", "--batch", "4", "--api-key", "secret", "--alias", "test-alias"],
                    env={"INK_MOCK_PROMPT_DELAY_MS": "100", "INK_MOCK_SCRIPT": long_script})
     small.headers = {"Authorization": "Bearer secret"}

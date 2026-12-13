@@ -135,6 +135,13 @@ rest.
   four depths for every context position; these are written during prompt processing and
   generation. A recurrent head then picks the drafted tokens one after the other on the GPU.
 - All paths share one KV cache and convolution state.
+- **The image encoder** (`--mmproj`) is a separate 23-block vision transformer (width 1024,
+  20-pixel patches, 2-D rotary position embedding, 2 × 2 patch merge, two-layer projector) that
+  runs in one GPU command buffer per image on the same matmul primitive, with FP16 weights. Its
+  output rows take the place of token embeddings: the engine addresses them through negative
+  token ids, unique per distinct image, so the prompt cache treats an image like any other run of
+  tokens. The server keeps the most recently used encoded images (keyed by a hash of the file
+  bytes), so a conversation that is resent does not encode its images again.
 
 ## Code layout
 
@@ -145,15 +152,17 @@ rest.
 | `src/kernels_quant.metal` | In-place readers for the low-bit GGUF formats, low-memory expansion, the 8-bit cache, the multi-token pass |
 | `src/kernels_dspark.metal` | Kernels of the DSpark draft model |
 | `src/quant_tables.*`, `tools/gen_quant_tables.py` | Codebooks of the GGUF IQ formats, generated from ggml's format header (the one place data from ggml is used) |
+| `src/vision.*`, `src/kernels_vision.metal` | Image decoding (ImageIO), resizing, and the image encoder |
 | `src/gguf.*`, `src/tokenizer.*` | GGUF reader, BPE tokenizer |
 | `src/chat.*`, `src/sampler.*`, `src/server.*`, `src/main.cpp` | Template, sampling, HTTP API |
-| `src/ink_test.cpp` | Developer tool: timing, logit comparison, cache tests (`build/ink-test`, built by `make`) |
+| `src/ink_test.cpp`, `src/vision_test.cpp` | Developer tools: timing, logit and embedding comparison, cache tests (`build/ink-test`, `build/vision-test`, built by `make`) |
 | `tests/` | Tokenizer, chat-template and server tests |
 | `tools/convert_ud_to_ref.py`, `ref/` | Builds a llama.cpp-loadable copy of Q8_K_XL and reference logits for validation |
 | `bench/` | The GPU micro-benchmarks that drove the kernel design |
 
 `INK_PROF=1` prints a per-stage time breakdown (it forces GPU syncs, so totals are inflated).
-`--verbose` prints, at exit, how many drafts were made and accepted.
+`--verbose` prints, at exit, how many drafts were made and accepted. `INK_VPROF=1` does the same
+for the image encoder.
 
 ## Validation
 
@@ -171,6 +180,10 @@ rest.
 - **`--low-mem`:** bit-identical logits to normal mode on all four kinds of file.
 - **Drafting:** against single-token generation, mean KL 5e-5 to 4e-4 over 200–300 teacher-forced
   steps on four model files; draft acceptance equal to llama.cpp's with the same draft model.
+- **Image encoder:** output embeddings compared with llama.cpp's (`libmtmd`) for five image sizes
+  from 117 to 4,015 tokens, including the scaled-down case, and for the BF16, Q8_0 and
+  Uncensored F16 encoder files: 0.4–0.8% RMS difference. A 232-token image prompt gives the same
+  48-token greedy continuation as llama.cpp on Q4_K_M, with logits 0.5–1% RMS apart.
 - **Prompt cache:** bit-identical to fresh evaluation for a repeated prompt, an extended prompt,
   an edited tail and a deep edit, with and without drafting.
 - **Tokenizer:** identical ids to `llama-tokenize` on 3.8M tokens. **Chat template:** identical

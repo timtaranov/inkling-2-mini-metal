@@ -315,13 +315,17 @@ struct Out {
     std::vector<PromptPart> parts;
     void add(std::string_view s, bool is_input) {
         if (s.empty()) return;
-        if (!parts.empty() && parts.back().is_input == is_input) parts.back().text.append(s);
-        else parts.push_back({std::string(s), is_input});
+        if (!parts.empty() && parts.back().is_input == is_input && !parts.back().image) parts.back().text.append(s);
+        else parts.push_back({std::string(s), is_input, nullptr});
     }
+    void image(const ojson * part) { parts.push_back({"<|unused_200054|>", false, part}); }
     void lit(std::string_view s) { add(s, false); }
     void in(std::string_view s) { add(s, true); }
     void append(Out && o) {
-        for (auto & p : o.parts) add(p.text, p.is_input);
+        for (auto & p : o.parts) {
+            if (p.image) parts.push_back(p);
+            else add(p.text, p.is_input);
+        }
     }
 };
 
@@ -504,7 +508,9 @@ std::vector<PromptPart> render_chat_parts(const ojson & request) {
                         if (role_s != "user" && role_s != "tool")
                             throw ChatError("Image content is only supported for user and tool messages");
                         rtok();
-                        r.lit("<|content_image|><|unused_200054|><|end_message|>");
+                        r.lit("<|content_image|>");
+                        r.image(&part);
+                        r.lit("<|end_message|>");
                     } else if (type_in(type, {"audio", "input_audio", "audio_url"})) {
                         throw ChatError("Inkling 2 does not accept audio input");
                     } else {

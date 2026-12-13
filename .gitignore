@@ -4,6 +4,7 @@ inkling-server
 tests/bin/
 tests/tok_build/
 ref/tools/ref_logits
+ref/tools/ref_mtmd
 server.log
 .DS_Store
 
