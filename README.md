@@ -14,9 +14,9 @@ same weights llama.cpp does roughly 300–870 and 36–48.
 
 ## Requirements
 
-- Any Apple silicon Mac (M1 or later) with macOS 26 or later; the kernels need Metal 4.
+- Any Apple silicon Mac with macOS 27 (Metal 4.1) for the Neural Accelerator kernels.
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
-- Memory: 18–32 GB free with `--low-mem`, 61–71 GB without it. See the table below.
+- Memory: 18–32 GB free with `--low-mem`, 37–47 GB without it (using Hadamard-INT8 prefill weights). See the table below.
 - A GGUF file of Inkling 2 Mini.
 
 ## Quick start

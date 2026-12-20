@@ -43,6 +43,8 @@ double now_s() {
 struct CountArgs { uint32_t w, h; float f; uint32_t pad; };
 struct NvArgs { uint32_t rows, K, rowBytes, pad; };
 struct GemmArgs { uint32_t N, M, K, ldb, ldc, pad0, pad1, pad2; };
+struct HadQArgs { uint32_t rows, K, lds, pad; };
+struct DMmArgs { uint32_t N, M, K, ldx, ldy, xsStride; float cap; uint32_t pad; };
 struct MoeArgs { uint32_t M, K, nTiles, pad; };
 struct EmbedArgs { uint32_t N; float eps; };
 struct NormArgs { uint32_t N; float eps; };
@@ -433,8 +435,10 @@ struct LayerW {
     size_t oAttnResQ = 0, oFfnResQ = 0, oFfnNorm = 0, oGateInp = 0, oProbsB = 0, oScaleGU = 0, oScaleDN = 0, oMsgQ = 0;
     bool hasAttnResQ = false;
     id<MTLBuffer> guH, dnH;          // half experts [NEXP][2FF][D], [NEXP][D][FF]
+    id<MTLBuffer> guI8, guSc, dnI8, dnSc;     // Hadamard-INT8 experts for fast prefill
+    id<MTLBuffer> attnI8, attnSc, woI8, woSc; // Hadamard-INT8 dense attn/wo for fast prefill
     id<MTLBuffer> guNV, dnNV;        // packed NVFP4 experts (rows of [K/16 scales][K/2 nibbles])
-    id<MTLBuffer> attnQ8, woQ8, guQ8, dnQ8;   // optional 8-bit copies for the decode path
+    id<MTLBuffer> attnQ8, woQ8, guQ8, dnQ8;   // optional 8-bit copies for the decode path (attnQ8/woQ8 tiled F_Q8T)
     id<MTLBuffer> loopW;             // half: 4 x { down [R x 2D], gain|forget [2D x R] }
     std::vector<float> scaleGU, scaleDN;
 };
@@ -488,6 +492,10 @@ private:
     void threads(const char * name, const T & args, std::initializer_list<B> bufs, size_t tx, size_t ty);
     void blit(id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t d_o, size_t n);
     void gemm(const char * name, B bB, B bA, B bC, uint32_t N, uint32_t M, uint32_t K, uint32_t ldb, uint32_t ldc);
+    void gemm_i8(B bB, B sx, B bA, B sw, B bC, uint32_t N, uint32_t M, uint32_t K, uint32_t ldb, uint32_t ldc);
+    void had_quant_h(B src, uint32_t rows, uint32_t K, uint32_t lds, B dstQ, B dstS);
+    void mm8_tile(int N, B W, uint32_t rows, uint32_t K, B x, uint32_t ldx, B y, uint32_t ldy, float cap = 0);
+    void mm4_tile(int N, B W, uint32_t rows, uint32_t K, B x, uint32_t ldx, B y, uint32_t ldy, float cap = 0, bool needSum = true);
 
     // ---- forward
     void ensure_kv(int upto);
@@ -510,24 +518,25 @@ private:
     std::unordered_map<uint64_t, int> ngLast;
     int ngIndexed = 0, ngMin = 4;
     void ng_sync();
-    int ng_draft(int32_t token, int32_t * out, int maxn);
+    int ng_draft(int32_t token, int32_t * out, int maxn, int minLen = 0);
     long statPasses = 0, statDrafted = 0, statAccepted = 0, statSingles = 0;
 
     // ---- DSpark draft model (see kernels_dspark.metal)
-    struct DsMat { id<MTLBuffer> w; bool q8 = false; };
+    struct DsMat { id<MTLBuffer> w; bool q8 = false; bool q8t = false; };
     struct DsLayer {
-        DsMat wq, wk, wv, wo, wg, wu, wd;
+        DsMat wqkv, wo, wg, wu, wd;
         id<MTLBuffer> wkc, wvc;      // context K / V projections, FP16
         id<MTLBuffer> small;         // f32: attn_norm | ffn_norm | ctx_norm (D each) | q_norm | k_norm | k_ctx_norm (DH each)
         float mix[4] = {0, 0, 0, 0};
     };
     bool dsOn = false;
+    bool fastPrefill = false;
     std::vector<DsLayer> dsL;
     std::vector<int> dsTapVisit;     // visit whose input is tap i; nVisits = the final normalized output
     std::vector<bool> dsSwa;
     int dsWindow = 0, dsBlock = 8;
     float dsMMix[4] = {0, 0, 0, 0}, dsRopeBase = 1e6f, dsCap = 0, dsEps = 1e-6f;
-    id<MTLBuffer> dsJoint, dsW1, dsW2, dsSmall;
+    id<MTLBuffer> dsJoint, dsW1, dsW2N4, dsSmall, bDsXS;
     size_t dsoJB = 0, dsoW2B = 0, dsoMask = 0, dsoOutN = 0, dsoTokN = 0, dsoMCN = 0;
     std::vector<id<MTLBuffer>> dsK, dsV;   // injected context K / V per decoder layer [positions][DKV] half
     id<MTLBuffer> bTaps, bDsX, bDsP, bDsRope, bDsFrnn;
@@ -541,7 +550,7 @@ private:
     void ds_inject(int N, int pos0);
     int ds_frnn_slot(int pos) const { for (int i = 0; i < FR_SLOTS; ++i) if (frnnPos[i] == pos) return i; return -1; }
     int ds_draft(int32_t token, int pos, int kmax, int32_t * out, float * prob);
-    void ds_mv(int N, const DsMat & m, uint32_t rows, uint32_t K, B x, uint32_t ldx, B y, uint32_t ldy);
+    void ds_mv(int N, const DsMat & m, uint32_t rows, uint32_t K, B x, uint32_t ldx, B y, uint32_t ldy, bool needSum = true);
     float draftMin = 0.5f;          // drafts are kept while the joint probability of the block stays above this
     long statDraftCalls = 0;
     id<MTLBuffer> expert_f16(const LayerW & L, bool gateUp);
@@ -634,6 +643,7 @@ private:
     int partCap = 0;   // chunks per head the partial buffers can hold
     std::vector<id<MTLBuffer>> kvK8, kvV8;   // --kv8: 8-bit copies of the full-attention caches (per visit)
     id<MTLBuffer> bRLog, bIds, bRW, bPairTok, bRowOfPair, bRowScale, bTiles, bXg, bH, bA, bOe, bY, bLogits;
+    id<MTLBuffer> bXinI8, bXinSc, bOI8, bOSc, bXgI8, bXgSc, bAI8, bASc;
 };
 
 // ----------------------------------------------------------------------------------------------------
@@ -780,6 +790,32 @@ void EngineImpl::gemm(const char * name, B bB, B bA, B bC, uint32_t N, uint32_t 
     groups(name, a, {bB, bA, bC}, (M + 63) / 64, (N + 63) / 64, 128);
 }
 
+void EngineImpl::gemm_i8(B bB, B sx, B bA, B sw, B bC, uint32_t N, uint32_t M, uint32_t K, uint32_t ldb, uint32_t ldc) {
+    GemmArgs a{N, M, K, ldb, ldc, 0, 0, 0};
+    if (N <= 64) {
+        groups("k_gemm_i8_64", a, {bB, sx, bA, sw, bC}, (M + 127) / 128, (N + 63) / 64, 128);
+    } else {
+        groups("k_gemm_i8", a, {bB, sx, bA, sw, bC}, (M + 127) / 128, (N + 127) / 128, 256);
+    }
+}
+
+void EngineImpl::had_quant_h(B src, uint32_t rows, uint32_t K, uint32_t lds, B dstQ, B dstS) {
+    HadQArgs a{rows, K, lds, 0};
+    groups("k_had_quant_h", a, {src, dstQ, dstS}, rows, 1, 256);
+}
+
+void EngineImpl::mm8_tile(int N, B W, uint32_t rows, uint32_t K, B x, uint32_t ldx, B y, uint32_t ldy, float cap) {
+    DMmArgs a{(uint32_t) N, rows, K, ldx, ldy, 0, cap, 0};
+    groups("d_mm8_8", a, {W, x, y}, (rows + 63) / 64, 1, 64);
+}
+
+void EngineImpl::mm4_tile(int N, B W, uint32_t rows, uint32_t K, B x, uint32_t ldx, B y, uint32_t ldy, float cap, bool needSum) {
+    const uint32_t nb = K / 32;
+    DMmArgs a{(uint32_t) N, rows, K, ldx, ldy, nb, cap, 0};
+    if (needSum) groups("k_row_sum32", a, {x, B(bDsXS)}, nb, (size_t) N, 32);
+    groups("d_mm4_8", a, {W, x, y, B(bDsXS)}, (rows + 63) / 64, 1, 64);
+}
+
 // ----------------------------------------------------------------------------------------------------
 void EngineImpl::load_hparams(const GGUF & g) {
     const std::string arch = g.str("general.architecture");
@@ -856,7 +892,7 @@ void EngineImpl::load_hparams(const GGUF & g) {
 void EngineImpl::build_library() {
     NSString * src = [[NSString alloc] initWithBytes:kernels_metal_src length:kernels_metal_src_len encoding:NSUTF8StringEncoding];
     MTLCompileOptions * o = [MTLCompileOptions new];
-    o.languageVersion = MTLLanguageVersion4_0;
+    o.languageVersion = MTLLanguageVersion4_1;
     o.preprocessorMacros = @{
         @"D": @(hp.D), @"NH": @(hp.NH), @"NKV": @(hp.NKV), @"DH": @(hp.DH), @"NREL": @(hp.NREL), @"NEXP": @(hp.NEXP),
         @"NUSED": @(hp.NUSED), @"FF": @(hp.FF), @"NCONV": @(hp.NCONV),
@@ -864,7 +900,7 @@ void EngineImpl::build_library() {
     };
     NSError * err = nil;
     lib = [dev newLibraryWithSource:src options:o error:&err];
-    if (!lib) throw std::runtime_error(std::string("engine: GPU kernel compilation failed. This server needs Metal 4 (Apple silicon, macOS 26 or later). Compiler output: ") + err.localizedDescription.UTF8String);
+    if (!lib) throw std::runtime_error(std::string("engine: GPU kernel compilation failed. This server needs Metal 4.1 (Apple silicon, macOS 27). Compiler output: ") + err.localizedDescription.UTF8String);
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -896,12 +932,21 @@ void EngineImpl::load_weights(const GGUF & g) {
         dequant_range(t.type, t.data, 0, n, dst);
     };
 
-    // FP16 rows -> 8-bit rows of [K/32 half scales][K int8] (GGUF Q8_0 blocks, de-interleaved)
+    // FP16 rows -> flat 8-bit rows of [K/32 half scales][K int8] (used for MoE experts)
     auto make_q8 = [&](id<MTLBuffer> src, size_t rows, size_t K) {
         const size_t rowBytes = K + K / 16;
         id<MTLBuffer> out = new_buf(rows * rowBytes + 65536);
         NvArgs a{(uint32_t) rows, (uint32_t) K, (uint32_t) rowBytes, 0};
         threads("k_f16_to_q8", a, {B(src), B(out)}, K / 32, rows);
+        return out;
+    };
+    // FP16 rows -> tiled F_Q8T ([rows/64][K/32] tiles of [64 half scales][64 x 32 int8]) for dense decode / mini
+    auto make_q8t = [&](id<MTLBuffer> src, size_t rows, size_t K) {
+        const size_t rowsPad = (rows + 63) & ~(size_t) 63;
+        id<MTLBuffer> out = new_buf(rowsPad * (K + K / 16) + 65536);
+        memset(out.contents, 0, out.length);
+        NvArgs a{(uint32_t) rows, (uint32_t) K, (uint32_t) (K + K / 16), 0};
+        threads("k_f16_to_q8t", a, {B(src), B(out)}, K / 32, rows);
         return out;
     };
     // Quantized variants of the file store the 16-bit tensors (and, in some, all experts) in GGUF block
@@ -932,7 +977,7 @@ void EngineImpl::load_weights(const GGUF & g) {
             to_f16(t, (char *) buf.contents + offBytes);
         }
     };
-    // Q8_0 tensor rows -> our 8-bit rows, verbatim.  Blocks never straddle rows (K is a multiple of 32).
+    // Q8_0 tensor rows -> flat 8-bit rows, verbatim.  Blocks never straddle rows (K is a multiple of 32).
     auto q8_exact = [&](const GGTensor & t, uint8_t * dst, size_t rows, size_t K) {
         const size_t nb = K / 32, rowB = K + K / 16;
         const uint8_t * src = t.data;
@@ -948,6 +993,25 @@ void EngineImpl::load_weights(const GGUF & g) {
             }
         });
     };
+    // Q8_0 tensor rows -> tiled F_Q8T starting at destination row row0
+    auto q8t_exact = [&](const GGTensor & t, uint8_t * dst, size_t row0, size_t rows, size_t K) {
+        const size_t nb = K / 32, tgStride = 64 * (K + K / 16);
+        const uint8_t * src = t.data;
+        const size_t per = 256;
+        dispatch_apply((rows + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+            for (size_t i = ci * per; i < std::min(rows, (ci + 1) * per); ++i) {
+                const size_t r = row0 + i;
+                const size_t tg = r >> 6, rl = r & 63;
+                const uint8_t * s = src + i * nb * 34;
+                uint8_t * base = dst + tg * tgStride;
+                for (size_t u = 0; u < nb; ++u) {
+                    uint8_t * tile = base + u * (64 * 34);
+                    memcpy(tile + rl * 2, s + u * 34, 2);
+                    memcpy(tile + 128 + rl * 32, s + u * 34 + 2, 32);
+                }
+            }
+        });
+    };
     // 8-bit copy of an FP16 buffer holding one tensor: verbatim for Q8_0 sources
     auto q8_of = [&](const GGTensor & t, id<MTLBuffer> f16, size_t rows, size_t K) {
         if (t.type != GG_Q8_0) return make_q8(f16, rows, K);
@@ -955,6 +1019,16 @@ void EngineImpl::load_weights(const GGUF & g) {
         q8_exact(t, (uint8_t *) out.contents, rows, K);
         return out;
     };
+    auto q8t_of = [&](const GGTensor & t, id<MTLBuffer> f16, size_t rows, size_t K) {
+        if (t.type != GG_Q8_0) return make_q8t(f16, rows, K);
+        const size_t rowsPad = (rows + 63) & ~(size_t) 63;
+        id<MTLBuffer> out = new_buf(rowsPad * (K + K / 16) + 65536);
+        memset(out.contents, 0, out.length);
+        q8t_exact(t, (uint8_t *) out.contents, 0, rows, K);
+        return out;
+    };
+
+    fastPrefill = !opt.low_mem && !getenv("INK_FP16_PREFILL");
 
     // ue4m3 scale table
     bScaleTab = new_buf(256 * 4);
@@ -970,7 +1044,7 @@ void EngineImpl::load_weights(const GGUF & g) {
         bOut = new_buf(to.nelements() * 2 + 65536);
         load_f16(te, bEmb, 0, true);
         load_f16(to, bOut, 0, true);
-        if (opt.q8) bOutQ8 = q8_of(to, bOut, hp.vocabPadded, D);
+        if (opt.q8) bOutQ8 = q8t_of(to, bOut, hp.vocabPadded, D);
         bGlobalSmall = new_buf(3 * D * 4);
         float * s = (float *) bGlobalSmall.contents;
         oTokNorm = 0; oOutNorm = D; oOutResQ = 2 * D;
@@ -986,6 +1060,13 @@ void EngineImpl::load_weights(const GGUF & g) {
         loopKVQ.resize(g.get("loop_kv_res_query.weight").nelements());
         read_f32(g.get("loop_res_query.weight"), loopQ.data());
         read_f32(g.get("loop_kv_res_query.weight"), loopKVQ.data());
+    }
+
+    // Reusable FP16 scratch for fastPrefill Hadamard-INT8 conversion (avoids keeping 49 GB FP16 experts)
+    id<MTLBuffer> tmpGu = nil, tmpDn = nil;
+    if (fastPrefill) {
+        tmpGu = new_buf(NE * 2 * FF * D * 2 + 65536);
+        tmpDn = new_buf(NE * D * FF * 2 + 65536);
     }
 
     layers.resize(hp.nLayers);
@@ -1038,6 +1119,14 @@ void EngineImpl::load_weights(const GGUF & g) {
                 for (const Part & pt : parts)
                     if (pt.t->type == GG_Q8_0) q8_exact(*pt.t, (uint8_t *) L.attnQ8.contents + (size_t) pt.row * (D + D / 16), pt.rows, D);
             }
+        }
+        if (fastPrefill) {
+            L.attnI8 = new_buf((size_t) PW * D + 65536);
+            L.attnSc = new_buf((size_t) PW * 4 + 4096);
+            had_quant_h(B(L.attn), PW, (uint32_t) D, (uint32_t) D, B(L.attnI8), B(L.attnSc));
+            L.woI8 = new_buf(D * DQ + 65536);
+            L.woSc = new_buf(D * 4 + 4096);
+            had_quant_h(B(L.wo), (uint32_t) D, (uint32_t) DQ, (uint32_t) DQ, B(L.woI8), B(L.woSc));
         }
 
         // --- small f32 parameters
@@ -1220,8 +1309,10 @@ void EngineImpl::load_weights(const GGUF & g) {
             return out;
         };
         // Each expert tensor on its own: the decode path reads NVFP4, Q4_K and Q5_0 in place and uses 8-bit
-        // copies for every other format; prompt processing always gets the FP16 expansion H.
-        auto load_expert = [&](const GGTensor & t, size_t K, size_t rows, id<MTLBuffer> __strong & H, id<MTLBuffer> __strong & NV,
+        // copies for every other format; prompt processing uses Hadamard-INT8 (fastPrefill, halving RAM)
+        // or on-the-fly FP16 expansion (--low-mem) or persistent FP16 (INK_FP16_PREFILL=1).
+        auto load_expert = [&](const GGTensor & t, size_t K, size_t rows, id<MTLBuffer> __strong & H, id<MTLBuffer> __strong & I8,
+                               id<MTLBuffer> __strong & Sc, id<MTLBuffer> tmpH, id<MTLBuffer> __strong & NV,
                                id<MTLBuffer> __strong & P, uint32_t & fmt, id<MTLBuffer> __strong & Q8) {
             // INK_NO_NATIVE=types (comma separated GGUF type ids, or 'all'): debugging aid, use the 8-bit copies instead
             static const char * noNat = getenv("INK_NO_NATIVE");
@@ -1236,24 +1327,33 @@ void EngineImpl::load_weights(const GGUF & g) {
             // prompt time, so no FP16 copy is kept (Q8_0 data is such a form too)
             if (opt.low_mem && !NV && !P && t.type == GG_Q8_0) Q8 = q8_of(t, nil, rows, K);
             if (opt.low_mem && (NV || P || Q8)) return;
-            H = new_buf(t.nelements() * 2 + 65536);
+            const bool needKeepH = !fastPrefill || (!NV && !P && !opt.q8);
+            id<MTLBuffer> f16 = needKeepH ? new_buf(t.nelements() * 2 + 65536) : tmpH;
+            if (needKeepH) H = f16;
             if (NV) {
                 NvArgs na{(uint32_t) rows, (uint32_t) K, (uint32_t) (K / 16 + K / 2), 0};
-                threads("k_nvfp4_to_f16", na, {B(NV), B(bScaleTab), B(H)}, K / 16, na.rows);
-                return;
+                threads("k_nvfp4_to_f16", na, {B(NV), B(bScaleTab), B(f16)}, K / 16, na.rows);
+            } else {
+                load_f16(t, f16, 0, true);
+                if (!P && opt.q8) Q8 = q8_of(t, f16, rows, K);
             }
-            load_f16(t, H, 0, true);
-            if (!P && opt.q8) Q8 = q8_of(t, H, rows, K);
+            if (fastPrefill) {
+                I8 = new_buf(rows * K + 65536);
+                Sc = new_buf(rows * 4 + 4096);
+                had_quant_h(B(f16), (uint32_t) rows, (uint32_t) K, (uint32_t) K, B(I8), B(Sc));
+            }
         };
-        load_expert(tgu, D, NE * 2 * FF, L.guH, L.guNV, L.guP, L.guFmt, L.guQ8);
-        load_expert(tdn, FF, NE * D, L.dnH, L.dnNV, L.dnP, L.dnFmt, L.dnQ8);
+        load_expert(tgu, D, NE * 2 * FF, L.guH, L.guI8, L.guSc, tmpGu, L.guNV, L.guP, L.guFmt, L.guQ8);
+        load_expert(tdn, FF, NE * D, L.dnH, L.dnI8, L.dnSc, tmpDn, L.dnNV, L.dnP, L.dnFmt, L.dnQ8);
         L.nv = L.guNV && L.dnNV;
         flush(true);
         if (opt.verbose) fprintf(stderr, "engine: loaded layer %d (%s, %s experts) %.1fs\n", il, L.swa ? "swa" : "full",
                                  L.nv ? "nvfp4" : "f16", now_s() - t0);
     }
+    if (tmpGu) { drop_buf(tmpGu); tmpGu = nil; }
+    if (tmpDn) { drop_buf(tmpDn); tmpDn = nil; }
     flush(true);
-    if (opt.verbose) fprintf(stderr, "engine: weights ready in %.1fs\n", now_s() - t0);
+    if (opt.verbose) fprintf(stderr, "engine: weights ready in %.1fs (%s prefill)\n", now_s() - t0, fastPrefill ? "int8-hadamard" : "fp16");
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -1311,6 +1411,16 @@ void EngineImpl::alloc_state() {
     bA = new_buf(R * FF * 2, true);
     bOe = new_buf(R * D * 4, true);
     bY = new_buf(N * D * 4, true);
+    if (fastPrefill) {
+        bXinI8 = new_buf(3 * N * D + 65536, true);
+        bXinSc = new_buf(3 * N * 4 + 4096, true);
+        bOI8 = new_buf(N * DQ + 65536, true);
+        bOSc = new_buf(N * 4 + 4096, true);
+        bXgI8 = new_buf(R * D + 65536, true);
+        bXgSc = new_buf(R * 4 + 4096, true);
+        bAI8 = new_buf(R * FF + 65536, true);
+        bASc = new_buf(R * 4 + 4096, true);
+    }
     bLogits = new_buf((size_t) hp.vocabPadded * 4, true);
     if (opt.draft > 0) {
         if (dsOn) ds_alloc();
@@ -1407,6 +1517,8 @@ bool EngineImpl::restore_checkpoint(int maxPos, bool needLogits) {
     }
     seq.resize(c.pos);
     ckpts.erase(ckpts.begin() + best + 1, ckpts.end());
+    ngLast.clear();
+    ngIndexed = 0;
     return true;
 }
 
@@ -1679,11 +1791,12 @@ void EngineImpl::control(int N, const LayerW & L, int c, B x, B msg, size_t norm
     const size_t D = hp.D, R = hp.gateRank;
     const size_t per = (R * 2 * D + 2 * D * R) * 2;   // bytes per controller
     NormArgs na{(uint32_t) N, 1e-6f};
-    groups("k_ctrl_gate_in", na, {x, msg, B(bGateIn)}, N, 1, 32);
+    groups("k_ctrl_gate_in", na, {x, msg, B(bGateIn)}, N, 1, 288);
     gemm("k_gemm_hh_f", B(bGateIn), B(L.loopW, c * per), B(bG64), N, (uint32_t) R, (uint32_t) (2 * D), (uint32_t) (2 * D), (uint32_t) R);
-    gemm("k_gemm_fh_f", B(bG64), B(L.loopW, c * per + R * 2 * D * 2), B(bGF), N, (uint32_t) (2 * D), (uint32_t) R, (uint32_t) R, (uint32_t) (2 * D));
+    GemmArgs ga{(uint32_t) N, (uint32_t) (2 * D), (uint32_t) R, (uint32_t) R, (uint32_t) (2 * D), 0, 0, 0};
+    groups("k_gemm_fh_h", ga, {B(bG64), B(L.loopW, c * per + R * 2 * D * 2), B(bGF)}, (2 * D + 127) / 128, (N + 63) / 64, 128);
     CtrlArgs ca{(uint32_t) N, hp.eps, wantF32 ? 1u : 0u, 0};
-    groups("k_ctrl_apply_norm", ca, {x, msg, B(bGF), B(L.small, normOff * 4), outH, B(bXff32)}, N, 1, 32);
+    groups("k_ctrl_apply_norm", ca, {x, msg, B(bGF), B(L.small, normOff * 4), outH, B(bXff32)}, N, 1, 288);
 }
 
 // MoE feed-forward: bXin[0] (half) / bXff32 (f32) -> bY
@@ -1711,6 +1824,7 @@ id<MTLBuffer> EngineImpl::expert_f16(const LayerW & L, bool gateUp) {
 void EngineImpl::moe(int N, const LayerW & L) {
     const size_t D = hp.D, FF = hp.FF;
     const int U = hp.NUSED, NE = hp.NEXP;
+    if (fastPrefill && L.guI8 && L.dnI8) had_quant_h(B(bXin), (uint32_t) N, (uint32_t) D, (uint32_t) D, B(bXinI8), B(bXinSc));
     gemm("k_gemm_ff_f", B(bXff32), B(L.small, L.oGateInp * 4), B(bRLog), N, NE, (uint32_t) D, (uint32_t) D, NE);
     RouteArgs ra{(uint32_t) N, hp.wScale, 1e-20f, 0};
     threads("k_route", ra, {B(bRLog), B(L.small, L.oProbsB * 4), B(bIds), B(bRW)}, N, 1);
@@ -1749,20 +1863,33 @@ void EngineImpl::moe(int N, const LayerW & L) {
 
     prof("moe_sort_cpu");
     RowsArgs rows{(uint32_t) R, (uint32_t) N, hp.situBeta, hp.situLBeta};
-    threads("k_gather", rows, {B(bXin), B(bPairTok), B(bXg)}, D / 4, R);
-    prof("moe_gather");
-    MoeArgs m1{(uint32_t) (2 * FF), (uint32_t) D, nTiles, 0};
-    id<MTLBuffer> guW = expert_f16(L, true);
-    prof("moe_expand");
-    groups("k_gemm_moe", m1, {B(bXg), B(guW), B(bH), B(bTiles)}, nTiles, (2 * FF + 63) / 64, 128);
-    prof("moe_gemm_gu");
-    threads("k_act", rows, {B(bH), B(bRowScale), B(bA)}, FF, R);
-    prof("moe_act");
-    MoeArgs m2{(uint32_t) D, (uint32_t) FF, nTiles, 0};
-    id<MTLBuffer> dnW = expert_f16(L, false);
-    prof("moe_expand");
-    groups("k_gemm_moe", m2, {B(bA), B(dnW), B(bOe), B(bTiles)}, nTiles, (D + 63) / 64, 128);
-    prof("moe_gemm_dn");
+    if (fastPrefill && L.guI8 && L.dnI8) {
+        threads("k_gather_i8", rows, {B(bXinI8), B(bXinSc), B(bPairTok), B(bXgI8), B(bXgSc)}, D / 8, R);
+        prof("moe_gather");
+        MoeArgs m1{(uint32_t) (2 * FF), (uint32_t) D, nTiles, 0};
+        groups("k_gemm_moe_i8", m1, {B(bXgI8), B(bXgSc), B(L.guI8), B(L.guSc), B(bH), B(bTiles)}, nTiles, (2 * FF + 127) / 128, 128);
+        prof("moe_gemm_gu");
+        groups("k_act_i8", rows, {B(bH), B(bRowScale), B(bAI8), B(bASc)}, R, 1, 256);
+        prof("moe_act");
+        MoeArgs m2{(uint32_t) D, (uint32_t) FF, nTiles, 0};
+        groups("k_gemm_moe_i8", m2, {B(bAI8), B(bASc), B(L.dnI8), B(L.dnSc), B(bOe), B(bTiles)}, nTiles, (D + 127) / 128, 128);
+        prof("moe_gemm_dn");
+    } else {
+        threads("k_gather", rows, {B(bXin), B(bPairTok), B(bXg)}, D / 4, R);
+        prof("moe_gather");
+        MoeArgs m1{(uint32_t) (2 * FF), (uint32_t) D, nTiles, 0};
+        id<MTLBuffer> guW = expert_f16(L, true);
+        prof("moe_expand");
+        groups("k_gemm_moe", m1, {B(bXg), B(guW), B(bH), B(bTiles)}, nTiles, (2 * FF + 63) / 64, 128);
+        prof("moe_gemm_gu");
+        threads("k_act", rows, {B(bH), B(bRowScale), B(bA)}, FF, R);
+        prof("moe_act");
+        MoeArgs m2{(uint32_t) D, (uint32_t) FF, nTiles, 0};
+        id<MTLBuffer> dnW = expert_f16(L, false);
+        prof("moe_expand");
+        groups("k_gemm_moe", m2, {B(bA), B(dnW), B(bOe), B(bTiles)}, nTiles, (D + 63) / 64, 128);
+        prof("moe_gemm_dn");
+    }
     threads("k_combine", rows, {B(bOe), B(bRowOfPair), B(bRW), B(bY)}, D, N);
     prof("moe_combine");
 }
@@ -1983,7 +2110,7 @@ void EngineImpl::forward_mini(const int32_t * toks, int N, int pos0) {
         ds_tap((int) visits.size(), N, B(bXff32));
         ds_inject(N, pos0);
     }
-    if (bOutQ8) mmv("m_mv_q8_h", N, B(bOutQ8), (uint32_t) hp.vocab, D, B(bXin), D, B(bLogitsM), (uint32_t) hp.vocabPadded, hp.softcap);
+    if (bOutQ8) mm8_tile(N, B(bOutQ8), (uint32_t) hp.vocab, D, B(bXin), D, B(bLogitsM), (uint32_t) hp.vocabPadded, hp.softcap);
     else mmv("m_mv_h_h", N, B(bOut), (uint32_t) hp.vocab, D, B(bXin), D, B(bLogitsM), (uint32_t) hp.vocabPadded, hp.softcap);
     flush(true);
     prof("m_logits");
@@ -2018,13 +2145,61 @@ void EngineImpl::ds_load(const std::string & path) {
         if (t.nelements() != n || !dequant_supported(t.type) || n % dequant_block(t.type)) throw std::runtime_error("engine: unexpected draft tensor " + name);
         dequant_range(t.type, t.data, 0, n, dst);
     };
-    // matrix [rows][K]: Q8_0 rows are kept as they are, anything else becomes FP16
-    auto mat = [&](const std::string & name, size_t rows, size_t K, bool allowQ8) {
+    // Encode float rows into tiled F_Q8T ([rows/64][K/32] tiles of [64 half scales][64 x 32 int8])
+    auto encode_q8t_row = [](const float * w, uint8_t * dst, size_t r, size_t K) {
+        const size_t nb = K / 32, tg = r >> 6, rl = r & 63;
+        uint8_t * base = dst + tg * (64 * (K + K / 16));
+        for (size_t u = 0; u < nb; ++u) {
+            const float * x = w + u * 32;
+            float mx = 0.0f;
+            for (int j = 0; j < 32; ++j) mx = std::max(mx, fabsf(x[j]));
+            const __fp16 hs = (__fp16) (mx / 127.0f);
+            const float sc = (float) hs, inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            uint8_t * tile = base + u * (64 * 34);
+            memcpy(tile + rl * 2, &hs, 2);
+            int8_t * o = (int8_t *) (tile + 128 + rl * 32);
+            for (int j = 0; j < 32; ++j) {
+                int q = (int) lroundf(x[j] * inv);
+                o[j] = (int8_t) (q < -127 ? -127 : (q > 127 ? 127 : q));
+            }
+        }
+    };
+    auto pack_q8t_tensor = [&](const GGTensor & t, uint8_t * dst, size_t row0, size_t rows, size_t K) {
+        const uint8_t * src = t.data;
+        const uint32_t type = t.type;
+        const size_t nb = K / 32, tgStride = 64 * (K + K / 16);
+        dispatch_apply(rows, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
+            if (type == GG_Q8_0) {
+                const size_t rr = row0 + r, tg = rr >> 6, rl = rr & 63;
+                const uint8_t * sp = src + r * nb * 34;
+                uint8_t * base = dst + tg * tgStride;
+                for (size_t u = 0; u < nb; ++u) {
+                    uint8_t * tile = base + u * (64 * 34);
+                    memcpy(tile + rl * 2, sp + u * 34, 2);
+                    memcpy(tile + 128 + rl * 32, sp + u * 34 + 2, 32);
+                }
+            } else {
+                std::vector<float> tmp(K);
+                dequant_range(type, src, r * K, (r + 1) * K, tmp.data());
+                encode_q8t_row(tmp.data(), dst, row0 + r, K);
+            }
+        });
+    };
+
+    // matrix [rows][K]: mode 2 = tiled F_Q8T (for large M >= 4096), mode 1 = flat Q8 (verbatim Q8_0), mode 0 = FP16
+    auto mat = [&](const std::string & name, size_t rows, size_t K, int mode) {
         const GGTensor & t = g.get(name);
         if (t.dims.size() != 2 || t.dims[0] != K || t.dims[1] != rows || !dequant_supported(t.type)) throw std::runtime_error("engine: unexpected draft tensor " + name);
         DsMat m;
         const uint8_t * src = t.data;
-        if (t.type == GG_Q8_0 && allowQ8) {
+        const uint32_t type = t.type;
+        if (mode == 2) {
+            m.q8t = true;
+            const size_t rowsPad = (rows + 63) & ~(size_t) 63;
+            m.w = new_buf(rowsPad * (K + K / 16) + 65536);
+            memset(m.w.contents, 0, m.w.length);
+            pack_q8t_tensor(t, (uint8_t *) m.w.contents, 0, rows, K);
+        } else if (mode == 1 && type == GG_Q8_0) {
             m.q8 = true;
             const size_t nb = K / 32, rowB = K + K / 16;
             m.w = new_buf(rows * rowB + 65536);
@@ -2037,7 +2212,6 @@ void EngineImpl::ds_load(const std::string & path) {
         } else {
             m.w = new_buf(rows * K * 2 + 65536);
             __fp16 * dst = (__fp16 *) m.w.contents;
-            const uint32_t type = t.type;
             const size_t n = rows * K, chunk = 1u << 18;
             dispatch_apply((n + chunk - 1) / chunk, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
                 const size_t i0 = ci * chunk, i1 = std::min(n, i0 + chunk);
@@ -2055,15 +2229,27 @@ void EngineImpl::ds_load(const std::string & path) {
         DsLayer & L = dsL[il];
         const std::string p = "blk." + std::to_string(il) + ".";
         dsSwa[il] = dsWindow > 0 && il < (int) pat.size() && pat[il] != 0;
-        L.wq = mat(p + "attn_q.weight", DQ, D, true);
-        L.wk = mat(p + "attn_k.weight", DKV, D, true);
-        L.wv = mat(p + "attn_v.weight", DKV, D, true);
-        L.wo = mat(p + "attn_output.weight", D, DQ, true);
-        L.wg = mat(p + "ffn_gate.weight", DFF, D, true);
-        L.wu = mat(p + "ffn_up.weight", DFF, D, true);
-        L.wd = mat(p + "ffn_down.weight", D, DFF, true);
-        L.wkc = mat(p + "attn_k_ctx.weight", DKV, D, false).w;
-        L.wvc = mat(p + "attn_v_ctx.weight", DKV, D, false).w;
+        // Fuse wq [DQ x D], wk [DKV x D], wv [DKV x D] into one exact tiled F_Q8T [5120 x D] (80 TGs)
+        {
+            const GGTensor & tq = g.get(p + "attn_q.weight");
+            const GGTensor & tk = g.get(p + "attn_k.weight");
+            const GGTensor & tv = g.get(p + "attn_v.weight");
+            const size_t totR = DQ + 2 * DKV;
+            if (tq.nelements() != DQ * D || tk.nelements() != DKV * D || tv.nelements() != DKV * D)
+                throw std::runtime_error("engine: unexpected draft qkv tensor shape");
+            L.wqkv.q8t = true;
+            L.wqkv.w = new_buf(((totR + 63) & ~(size_t) 63) * (D + D / 16) + 65536);
+            memset(L.wqkv.w.contents, 0, L.wqkv.w.length);
+            pack_q8t_tensor(tq, (uint8_t *) L.wqkv.w.contents, 0, DQ, D);
+            pack_q8t_tensor(tk, (uint8_t *) L.wqkv.w.contents, DQ, DKV, D);
+            pack_q8t_tensor(tv, (uint8_t *) L.wqkv.w.contents, DQ + DKV, DKV, D);
+        }
+        L.wo = mat(p + "attn_output.weight", D, DQ, 1);
+        L.wg = mat(p + "ffn_gate.weight", DFF, D, 2);
+        L.wu = mat(p + "ffn_up.weight", DFF, D, 2);
+        L.wd = mat(p + "ffn_down.weight", D, DFF, 1);
+        L.wkc = mat(p + "attn_k_ctx.weight", DKV, D, 0).w;
+        L.wvc = mat(p + "attn_v_ctx.weight", DKV, D, 0).w;
         L.small = new_buf((3 * D + 3 * hp.DH) * 4);
         float * sm = (float *) L.small.contents;
         f32v(p + "attn_norm.weight", sm, D);
@@ -2078,9 +2264,48 @@ void EngineImpl::ds_load(const std::string & path) {
     const GGTensor & tm = g.get("mask_embd.weight");
     const size_t nMask = tm.nelements() / D;
     if (tm.nelements() % D || (int) nMask < dsBlock - 1) throw std::runtime_error("engine: unexpected draft tensor mask_embd.weight");
-    dsJoint = mat("joint_proj.weight", 3 * R, 2 * R + 2 * D, false).w;
-    dsW1 = mat("markov_w1.weight", (size_t) hp.vocab, R, false).w;
-    dsW2 = mat("markov_w2.weight", (size_t) hp.vocab, R, false).w;
+    dsJoint = mat("joint_proj.weight", 3 * R, 2 * R + 2 * D, 0).w;
+    dsW1 = mat("markov_w1.weight", (size_t) hp.vocab, R, 0).w;
+    // Encode markov_w2 [vocab x 256] as flat Q8 (272 B/row = 55 MB vs 103 MB FP16, verbatim Q8_0) for fused ds_w2_col_q8
+    {
+        const GGTensor & tw2 = g.get("markov_w2.weight");
+        if (tw2.dims.size() != 2 || tw2.dims[0] != R || tw2.dims[1] != (size_t) hp.vocab || !dequant_supported(tw2.type))
+            throw std::runtime_error("engine: unexpected draft tensor markov_w2.weight");
+        dsW2N4 = new_buf((size_t) hp.vocab * 272 + 65536);
+        uint8_t * dst = (uint8_t *) dsW2N4.contents;
+        const uint8_t * src = tw2.data;
+        const uint32_t type = tw2.type;
+        const size_t nv = (size_t) hp.vocab, per = 512;
+        dispatch_apply((nv + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+            float tmp[256];
+            for (size_t r = ci * per; r < std::min(nv, (ci + 1) * per); ++r) {
+                uint8_t * row = dst + r * 272;
+                if (type == GG_Q8_0) {
+                    const uint8_t * s = src + r * 8 * 34;
+                    for (int u = 0; u < 8; ++u) {
+                        memcpy(row + u * 2, s + u * 34, 2);
+                        memcpy(row + 16 + u * 32, s + u * 34 + 2, 32);
+                    }
+                } else {
+                    dequant_range(type, src, r * 256, (r + 1) * 256, tmp);
+                    for (int u = 0; u < 8; ++u) {
+                        const float * x = tmp + u * 32;
+                        float mx = 0.0f;
+                        for (int j = 0; j < 32; ++j) mx = std::max(mx, fabsf(x[j]));
+                        const __fp16 hs = (__fp16) (mx / 127.0f);
+                        const float sc = (float) hs, inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+                        memcpy(row + u * 2, &hs, 2);
+                        int8_t * o = (int8_t *) (row + 16 + u * 32);
+                        for (int j = 0; j < 32; ++j) {
+                            int q = (int) lroundf(x[j] * inv);
+                            o[j] = (int8_t) (q < -127 ? -127 : (q > 127 ? 127 : q));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    // markov_w2 encoded into dsW2N4 above; base logits use target's tiled bOutQ8 for exact Q8 draft accuracy
     dsoJB = 0; dsoW2B = 3 * R; dsoMask = dsoW2B + (size_t) hp.vocabPadded; dsoOutN = dsoMask + nMask * D; dsoTokN = dsoOutN + D; dsoMCN = dsoTokN + D;
     dsSmall = new_buf((dsoMCN + D) * 4);
     float * sm = (float *) dsSmall.contents;
@@ -2128,6 +2353,7 @@ void EngineImpl::ds_alloc() {
     bDsTok = new_buf(64 * 4, true);
     bDsProb = new_buf(64 * 4, true);
     bDsRopeD = new_buf(T * hp.DH * 4, true);
+    bDsXS = new_buf(T * (DFF / 32) * 4 + 4096, true);
     for (int i = 0; i < FR_SLOTS; ++i) frnnPos[i] = -1;
 }
 
@@ -2140,8 +2366,10 @@ void EngineImpl::ds_tap(int v, int N, B cur) {
     }
 }
 
-void EngineImpl::ds_mv(int N, const DsMat & m, uint32_t rows, uint32_t K, B x, uint32_t ldx, B y, uint32_t ldy) {
-    mmv(m.q8 ? "m_mv_q8_h" : "m_mv_h_h", N, B(m.w), rows, K, x, ldx, y, ldy);
+void EngineImpl::ds_mv(int N, const DsMat & m, uint32_t rows, uint32_t K, B x, uint32_t ldx, B y, uint32_t ldy, bool needSum) {
+    (void) needSum;
+    if (m.q8t) mm8_tile(N, B(m.w), rows, K, x, ldx, y, ldy);
+    else mmv(m.q8 ? "m_mv_q8_h" : "m_mv_h_h", N, B(m.w), rows, K, x, ldx, y, ldy);
 }
 
 static void ds_fill_rope(float * r, int pos0, int n, int dh, float base) {
@@ -2214,9 +2442,7 @@ int EngineImpl::ds_draft(int32_t token, int pos, int kmax, int32_t * out, float 
     for (size_t il = 0; il < dsL.size(); ++il) {
         const DsLayer & L = dsL[il];
         norm(B(L.small), false);
-        ds_mv(T, L.wq, DQ, D, B(bDsXh), D, B(bDsQP), PWd);
-        ds_mv(T, L.wk, DKV, D, B(bDsXh), D, B(bDsQP, DQ * 4), PWd);
-        ds_mv(T, L.wv, DKV, D, B(bDsXh), D, B(bDsQP, (DQ + DKV) * 4), PWd);
+        ds_mv(T, L.wqkv, PWd, D, B(bDsXh), D, B(bDsQP), PWd, true);
         DsPrepArgs pa{(uint32_t) T, PWd, 0, DQ, DQ + DKV, 0, 0, 1.0f / sqrtf((float) hp.DH), dsEps, 0, 0, 0};
         groups("ds_prep", pa, {B(bDsQP), B(L.small, 3 * D * 4), B(L.small, (3 * D + hp.DH) * 4), B(bDsRopeD), B(bDsQh), B(bDsBK), B(bDsBV)},
                hp.NH + 2 * hp.NKV, T, 32);
@@ -2239,18 +2465,18 @@ int EngineImpl::ds_draft(int32_t token, int pos, int kmax, int32_t * out, float 
         mb.pos0 = (uint32_t) (T - 1); mb.window = 0; mb.base0 = 0; mb.chunkKeys = (uint32_t) attnC; mb.chunk0 = nCtx;
         groups("m_attn_chunk", mb, {B(bDsQh), B(bDsBK), B(bDsBV), B(bRc), B(dsSmall), B(bMAttn)}, 1, hp.NKV, 256);
         groups("m_attn_merge", ma, {B(bMAttn), B(bDsQP), B(bDsO)}, hp.NH, T, 32);
-        ds_mv(T, L.wo, D, DQ, B(bDsO), DQ, B(bDsAO), D);
+        ds_mv(T, L.wo, D, DQ, B(bDsO), DQ, B(bDsAO), D, true);
         add(B(bDsAO));
         norm(B(L.small, D * 4), false);
-        ds_mv(T, L.wg, DFF, D, B(bDsXh), D, B(bDsG), DFF);
-        ds_mv(T, L.wu, DFF, D, B(bDsXh), D, B(bDsU), DFF);
+        ds_mv(T, L.wg, DFF, D, B(bDsXh), D, B(bDsG), DFF, true);
+        ds_mv(T, L.wu, DFF, D, B(bDsXh), D, B(bDsU), DFF, false);
         CountArgs ca{(uint32_t) (T * DFF), 1, 0, 0};
         threads("ds_act", ca, {B(bDsG), B(bDsU), B(bDsAct)}, (size_t) T * DFF, 1);
-        ds_mv(T, L.wd, D, DFF, B(bDsAct), DFF, B(bDsAO), D);
+        ds_mv(T, L.wd, D, DFF, B(bDsAct), DFF, B(bDsAO), D, true);
         add(B(bDsAO));
     }
     norm(B(dsSmall, dsoOutN * 4), true);
-    if (bOutQ8) mmv("m_mv_q8_h", T, B(bOutQ8), (uint32_t) hp.vocab, D, B(bDsXh), D, B(bDsBase), (uint32_t) hp.vocabPadded);
+    if (bOutQ8) mm8_tile(T, B(bOutQ8), (uint32_t) hp.vocab, D, B(bDsXh), D, B(bDsBase), (uint32_t) hp.vocabPadded);
     else mmv("m_mv_h_h", T, B(bOut), (uint32_t) hp.vocab, D, B(bDsXh), D, B(bDsBase), (uint32_t) hp.vocabPadded);
     // Markov head: one block position after the other, each conditioned on the token just chosen
     const uint32_t nch = ((uint32_t) hp.vocab + 1023) / 1024;
@@ -2259,9 +2485,8 @@ int EngineImpl::ds_draft(int32_t token, int pos, int kmax, int32_t * out, float 
         threads("ds_joint_in", sa, {B(bDsState), B(dsW1), B(bDsTok), B(bDsH), B(bDsFrnn, (size_t) fs * D * 4), B(bDsU5)}, 2 * 256 + 2 * D, 1);
         mmv("m_mv_h_f", 1, B(dsJoint), 3 * 256, 2 * 256 + 2 * D, B(bDsU5), 2 * 256 + 2 * D, B(bDsJ), 3 * 256);
         threads("ds_gate", sa, {B(bDsJ), B(dsSmall, dsoJB * 4), B(bDsState), B(bDsMarkov)}, 256, 1);
-        mmv("m_mv_h_f", 1, B(dsW2), (uint32_t) hp.vocab, 256, B(bDsMarkov), 256, B(bDsBias), (uint32_t) hp.vocabPadded);
         DsStepArgs sc{(uint32_t) i, (uint32_t) hp.vocab, (uint32_t) hp.vocabPadded, dsCap};
-        groups("ds_col", sc, {B(bDsBase), B(bDsBias), B(dsSmall, dsoW2B * 4), B(bDsCol), B(bDsArg)}, nch, 1, 32);
+        groups("ds_w2_col_q8", sc, {B(dsW2N4), B(bDsMarkov), B(bDsBase), B(dsSmall, dsoW2B * 4), B(bDsArg)}, nch, 1, 128);
         groups("ds_pick", sc, {B(bDsArg), B(bDsTok), B(bDsProb)}, 1, 1, 32);
     }
     flush(true);
@@ -2302,10 +2527,11 @@ void EngineImpl::ng_sync() {
 
 // Drafts for the tokens after `token` (about to be appended): what followed the most recent earlier
 // occurrence of the current ending, if at least ngMin tokens match.  Returns the number of drafts.
-int EngineImpl::ng_draft(int32_t token, int32_t * out, int maxn) {
+int EngineImpl::ng_draft(int32_t token, int32_t * out, int maxn, int minLen) {
     const int NG = 3;
+    const int req = minLen > 0 ? minLen : ngMin;
     const int n = (int) seq.size();
-    if (maxn <= 0 || n + 1 < ngMin) return 0;
+    if (maxn <= 0 || n + 1 < req) return 0;
     ng_sync();
     int32_t tail[NG];
     for (int i = 0; i < NG - 1; ++i) tail[i] = seq[n - (NG - 1) + i];
@@ -2322,7 +2548,7 @@ int EngineImpl::ng_draft(int32_t token, int32_t * out, int maxn) {
         if (a != b) break;
         ++len;
     }
-    if (len < ngMin) return 0;
+    if (len < req) return 0;
     int k = 0;
     while (k < maxn && e + k < n) { out[k] = seq[e + k]; ++k; }
     return k;
@@ -2372,7 +2598,7 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
 
     if (profOn) { flush(true); profT = now_s(); }
     EmbedArgs ea{(uint32_t) N, hp.eps};
-    groups("k_embed", ea, {B(bTok), B(bEmb), B(bGlobalSmall, oTokNorm * 4), B(hasImg ? bImg : bCur), B(bCur)}, N, 1, 32);
+    groups("k_embed", ea, {B(bTok), B(bEmb), B(bGlobalSmall, oTokNorm * 4), B(hasImg ? bImg : bCur), B(bCur)}, N, 1, 288);
 
     std::vector<uint32_t> blocks;   // NB slots of the mixed block inputs
     const uint32_t bankSlot = 4;
@@ -2388,7 +2614,7 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
         a.slot2 = slots.size() > 2 ? slots[2] : 0; a.slot3 = slots.size() > 3 ? slots[3] : 0;
         a.nbStride = (uint32_t) nbStride; a.outStride = (uint32_t) nbStride; a.wantF32 = wantF32;
         a.eps = hp.eps; a.mixEps = 1e-6f; a.qscale = qscale; a.wStride = wStride;
-        groups("k_mix_norm", a, {curB, B(bNB), queries, normw, outH, outF}, N, 1, 32);
+        groups("k_mix_norm", a, {curB, B(bNB), queries, normw, outH, outF}, N, 1, 288);
     };
 
     for (size_t v = 0; v < visits.size(); ++v) {
@@ -2435,7 +2661,22 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
 
         prof("mix/ctrl");
         // ---- projections
-        if (sameInputs) {
+        if (fastPrefill && L.attnI8) {
+            if (sameInputs) {
+                had_quant_h(B(bXin), (uint32_t) N, (uint32_t) D, (uint32_t) D, B(bXinI8), B(bXinSc));
+                gemm_i8(B(bXinI8), B(bXinSc), B(L.attnI8), B(L.attnSc), B(bP), N, PW, (uint32_t) D, (uint32_t) D, PW);
+            } else {
+                const uint32_t dyn = L.swa ? 0 : hp.NKV * hp.NCONV;
+                for (int j = 0; j < 3; ++j)
+                    had_quant_h(B(bXin, j * nbStride * 2), (uint32_t) N, (uint32_t) D, (uint32_t) D,
+                                B(bXinI8, j * nbStride), B(bXinSc, j * (size_t) NB_ * 4));
+                gemm_i8(B(bXinI8), B(bXinSc), B(L.attnI8), B(L.attnSc), B(bP), N, kCol, (uint32_t) D, (uint32_t) D, PW);
+                gemm_i8(B(bXinI8, nbStride), B(bXinSc, (size_t) NB_ * 4), B(L.attnI8, (size_t) kCol * D), B(L.attnSc, (size_t) kCol * 4),
+                        B(bP, kCol * 4), N, (uint32_t) DKV + dyn, (uint32_t) D, (uint32_t) D, PW);
+                gemm_i8(B(bXinI8, 2 * nbStride), B(bXinSc, 2 * (size_t) NB_ * 4), B(L.attnI8, (size_t) vCol * D), B(L.attnSc, (size_t) vCol * 4),
+                        B(bP, vCol * 4), N, (uint32_t) DKV + dyn, (uint32_t) D, (uint32_t) D, PW);
+            }
+        } else if (sameInputs) {
             gemm("k_gemm_hh_f", B(bXin), B(L.attn), B(bP), N, PW, (uint32_t) D, (uint32_t) D, PW);
         } else {
             const uint32_t dyn = L.swa ? 0 : hp.NKV * hp.NCONV;
@@ -2493,7 +2734,12 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
             groups("k_attn_mpp", aa, {B(bQh), B(kvK[v]), B(kvV[v]), B(bT), B(bP), B(bO)}, (N + attnQ - 1) / attnQ, hp.NH, 256);
         }
         prof(L.swa ? "attn_swa" : "attn_full");
-        gemm("k_gemm_hh_f", B(bO), B(L.wo), B(bAO), N, (uint32_t) D, (uint32_t) DQ, (uint32_t) DQ, (uint32_t) D);
+        if (fastPrefill && L.woI8) {
+            had_quant_h(B(bO), (uint32_t) N, (uint32_t) DQ, (uint32_t) DQ, B(bOI8), B(bOSc));
+            gemm_i8(B(bOI8), B(bOSc), B(L.woI8), B(L.woSc), B(bAO), N, (uint32_t) D, (uint32_t) DQ, (uint32_t) DQ, (uint32_t) D);
+        } else {
+            gemm("k_gemm_hh_f", B(bO), B(L.wo), B(bAO), N, (uint32_t) D, (uint32_t) DQ, (uint32_t) DQ, (uint32_t) D);
+        }
         prof("gemm_wo");
 
         // ---- residual; the first layer of a block starts a new stream and stores the old one
@@ -2501,7 +2747,7 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
         if (blockStart) {
             const uint32_t slot = (uint32_t) (il / hp.blockSize);
             NormArgs na{(uint32_t) N, 1e-6f};
-            groups("k_norm_store", na, {B(bCur), B(bNB, slot * nbStride * 4)}, N, 1, 32);
+            groups("k_norm_store", na, {B(bCur), B(bNB, slot * nbStride * 4)}, N, 1, 288);
             blocks.push_back(slot);
         }
         ConvArgs ca{(uint32_t) N, (uint32_t) D, (uint32_t) (2 * DKV), blockStart ? 0u : 1u, invsStatic, (uint32_t) D, 0, CH};
@@ -2651,16 +2897,26 @@ void EngineImpl::append(int32_t token) {
         int n = 1;
         const int room = std::min({opt.draft, MINI_MAX - 1, opt.max_ctx - pos - 1});
         if (dsOn && room > 0) {
-            // DSpark drafts, kept while the block is likely to be accepted as a whole
-            float pr[MINI_MAX];
-            const int k = ds_draft(token, pos, room, toks + 1, pr);
-            float joint = 1.0f;
-            for (int i = 0; i < k; ++i) {
-                joint *= pr[i];
-                if (joint < draftMin) break;
-                ++n;
+            // Hybrid n-gram burst: on strong verbatim context matches (>= 6 tokens), skip the DSpark GPU pass
+            int ngK = 0;
+            if (room >= 4) {
+                ngK = ng_draft(token, toks + 1, room, 6);
+                for (int i = 1; i <= ngK; ++i) if (is_image_token(toks[i])) { ngK = i - 1; break; }
             }
-            prof("draft");
+            if (ngK >= 4) {
+                n += ngK;
+            } else {
+                // DSpark drafts, kept while the block is likely to be accepted as a whole
+                float pr[MINI_MAX];
+                const int k = ds_draft(token, pos, room, toks + 1, pr);
+                float joint = 1.0f;
+                for (int i = 0; i < k; ++i) {
+                    joint *= pr[i];
+                    if (joint < draftMin) break;
+                    ++n;
+                }
+                prof("draft");
+            }
         } else if (opt.draft > 0) {
             n += ng_draft(token, toks + 1, room);
         }
@@ -2720,6 +2976,13 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             forward_batch(warm.data(), (int) warm.size(), 0, true);
             seq = warm;
             for (int i = 0; i < 3; ++i) { decode_token(warm[i], (int) seq.size()); seq.push_back(warm[i]); }
+            if (opt.draft > 0) {
+                if (dsOn) {
+                    int32_t dt[MINI_MAX]; float dp[MINI_MAX];
+                    ds_draft(warm[0], (int) seq.size(), std::min(opt.draft, dsBlock - 1), dt, dp);
+                }
+                forward_mini(warm.data(), std::min(opt.draft + 1, MINI_MAX), (int) seq.size());
+            }
         }
         reset();
         if (opt.verbose) fprintf(stderr, "engine: warm-up %.2fs\n", now_s() - t0);
