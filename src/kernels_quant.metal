@@ -359,13 +359,13 @@ kernel void m_attn_chunk(constant MAttnArgs & a, device const half * QG, device 
     auto tp = tensor(sp, dextents<int32_t, 2>(AC, (int) nq), array<int, 2>({1, AC}));
 
     mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(AQ, AC, DH, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        mpp::tensor_ops::matmul2d_descriptor(AQ, AC, DH, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
         execution_simdgroups<ANSG>> mm_qk;
     mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(AQ, DH, AC, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        mpp::tensor_ops::matmul2d_descriptor(AQ, DH, AC, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<ANSG>> mm_pv;
 
-    auto tv0 = tensor((device half *) Vc, dextents<int32_t, 2>(DH, AC), array<int, 2>({1, DKV}));
+    auto tv0 = tensor((device half *) Vc, extents<int32_t, DH, AC>(), array<int, 2>({1, DKV}));
     auto co = mm_pv.get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
     for (ushort i = 0; i < co.get_capacity(); ++i) {
         if (co.is_valid_element(i)) co[i] = 0.0f;
@@ -379,7 +379,7 @@ kernel void m_attn_chunk(constant MAttnArgs & a, device const half * QG, device 
         ++it;
         const ulong slot = kb & a.slotMask;
         {
-            auto tk = tensor((device half *) Kc + slot * DKV + hk * DH, dextents<int32_t, 2>(DH, AC), array<int, 2>({1, DKV}));
+            auto tk = tensor((device half *) Kc + slot * DKV + hk * DH, extents<int32_t, DH, AC>(), array<int, 2>({1, DKV}));
             mm_qk.run(tq, tk, ts);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -433,7 +433,7 @@ kernel void m_attn_chunk(constant MAttnArgs & a, device const half * QG, device 
             }
         }
         {
-            auto tv = tensor((device half *) Vc + slot * DKV + hk * DH, dextents<int32_t, 2>(DH, AC), array<int, 2>({1, DKV}));
+            auto tv = tensor((device half *) Vc + slot * DKV + hk * DH, extents<int32_t, DH, AC>(), array<int, 2>({1, DKV}));
             mm_pv.run(tp, tv, co);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

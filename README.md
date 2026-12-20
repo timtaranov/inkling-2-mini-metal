@@ -4,9 +4,9 @@ A single-model inference server for [Inkling 2 Mini](https://huggingface.co/unsl
 on Apple silicon, with an OpenAI-compatible API. It is written from scratch for this one model
 and for Metal: it does not link llama.cpp or ggml.
 
-On the machine it was built on (M5 Max, 128 GB) it processes prompts at 2,600–3,150 tokens per
-second and generates at 50–120 tokens per second depending on context length and options. On the
-same weights llama.cpp does roughly 300–870 and 36–48.
+On the machine it was built on (M5 Max, 128 GB) it processes prompts at 2,200–4,700 tokens per
+second and generates at 50–125 tokens per second depending on context length and options. On the
+same weights llama.cpp does 235–790 and 21–48.
 
 > **Experimental.** It runs one model architecture only, and has only ever been run on one
 > machine, an M5 Max. Other Apple silicon Macs should work but are untested, and the kernels are
@@ -14,9 +14,11 @@ same weights llama.cpp does roughly 300–870 and 36–48.
 
 ## Requirements
 
-- Any Apple silicon Mac (M1 or later) with macOS 26 or later; the kernels need Metal 4.
+- An Apple silicon Mac with macOS 27 or later: the kernels are built for Metal 4.1, which older
+  systems do not have.
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
-- Memory: 18–32 GB free with `--low-mem`, 61–71 GB without it. See the table below.
+- Memory: 39–47 GB depending on the model file, 18–32 GB with `--low-mem`, plus the context
+  cache ([by file](docs/design.md#model-files-and-memory)).
 - A GGUF file of Inkling 2 Mini.
 
 ## Quick start
@@ -26,19 +28,21 @@ git clone https://github.com/timtaranov/inkling-2-mini-metal && cd inkling-2-min
 make                                              # builds ./inkling-server
 
 mkdir -p models                                   # put these files here:
-#   Inkling-2-Mini-UD-Q4_K_XL.gguf     the model   (https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-#   dspark-Inkling-2-Mini-Q8_0.gguf    its DSpark draft model, 0.5 GB
+#   Inkling-2-Mini-UD-Q8_K_XL.gguf     the model   (https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+#   Inkling-2-Mini-dspark-Q8_0.gguf    its DSpark draft model, 0.5 GB
 #   Inkling-2-Mini-mmproj-BF16.gguf    its image encoder, 0.6 GB
 
-./inkling-server --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --low-mem \
-                 --draft-model models/dspark-Inkling-2-Mini-Q8_0.gguf \
+# --low-mem keeps memory at about 34 GB; leave it out for prompts twice as fast (about 50 GB)
+./inkling-server --verbose --model models/Inkling-2-Mini-UD-Q8_K_XL.gguf --low-mem \
+                 --draft-model models/Inkling-2-Mini-dspark-Q8_0.gguf \
                  --mmproj models/Inkling-2-Mini-mmproj-BF16.gguf
 ```
 
 The draft model is optional but recommended: it makes generation 1.2–1.6x faster (more on output
 that repeats code, and more at long context) without changing the output distribution. Leave
 `--draft-model` out to run without it. The image encoder is optional too: `--mmproj` lets chat
-requests carry images (see [Images](#images)); without it the server is text-only.
+requests carry images, sent as base64 `data:` URLs in the usual OpenAI form (see
+[docs/design.md](docs/design.md#images)); without it the server is text-only.
 
 ```sh
 curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -47,67 +51,39 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 ```
 
 Any OpenAI-compatible client works with base URL `http://127.0.0.1:8080/v1` and any API key.
-
-### Images
-
-Start the server with the model's image encoder (`--mmproj models/Inkling-2-Mini-mmproj-BF16.gguf`,
-0.6 GB; the Q8_0 and F16 variants load too) and send images as base64 `data:` URLs in the usual
-OpenAI form:
-
-```json
-{"role": "user", "content": [
-  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
-  {"type": "text", "text": "What is in this picture?"}]}
-```
-
-Anthropic-style parts (`{"type": "image", "source": {"type": "base64", "data": "..."}}`) are
-accepted as well. Any format macOS can decode works (JPEG, PNG, HEIC, WebP, …). An image costs
-one token per 40 × 40 pixels, so 208 tokens for 640 × 488; images above `--image-max-tokens`
-(default 1024, about 1280 × 1280) are scaled down first. Encoding takes 22 ms for 208 tokens and
-about 0.2 s for 1,000; after that the image is part of the cached conversation, so follow-up
-turns do not pay for it again.
-
-Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
-`/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. One request runs at a
-time; others queue. Each request is logged with its prompt and generation speed.
-
-The server listens on localhost only by default. `--api-key` adds a bearer-token check, but it
-is a plain HTTP server meant for local use: put it behind a proxy before exposing it to a network.
-
-`./run.sh [options]` rebuilds if sources changed and then starts the server. Without `--model`
-the server looks at `$INKLING_MODEL`, then for `Inkling-2-Mini-UD-Q8_K_XL.gguf` in `./models/`
-or next to this folder.
+[docs/design.md](docs/design.md#running-the-server) lists the endpoints and the other ways to
+start the server.
 
 ## Model files
 
 All of these are the same model; they differ in how the weights are stored.
 
-| File | Size on disk | Memory | Memory with `--low-mem` |
-|---|---|---|---|
-| `Inkling-2-Mini-UD-Q8_K_XL.gguf` | 22.9 GB | 68 GB | 32 GB |
-| `Inkling-2-Mini-UD-Q4_K_XL.gguf`, `…UD-Q4_K_M.gguf` | 17.6 / 16.6 GB | 68 GB | 25 GB |
-| `Inkling-2-Mini-UD-Q2_K_XL.gguf` | 9.1 GB | 61 GB | 18 GB |
+| File | Size on disk |
+|---|---|
+| `Inkling-2-Mini-UD-Q8_K_XL.gguf` | 22.9 GB |
+| `Inkling-2-Mini-UD-Q4_K_XL.gguf`, `…UD-Q4_K_M.gguf` | 17.6 / 16.6 GB |
+| `Inkling-2-Mini-UD-Q2_K_XL.gguf` | 9.1 GB |
 
 The `UD-*` files come from [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF).
 Other quantizations of the same model should load too; a conventional Q4_K / Q5_0 file was
-tested (71 GB, 24 GB with `--low-mem`). The smaller files are not faster, they only save disk
-space and memory. Q4_K_XL with `--low-mem` is a good starting point.
+tested. The smaller files are not faster, they only save disk space and memory.
 
-Memory grows with the conversation: a few GB more at 100K tokens (Q4_K_XL with `--low-mem`
-measured 31 GB at 116K tokens, 33 GB with a draft model).
+Supported tensor formats: F32, F16, BF16, NVFP4, MXFP4, Q8_0, Q6_K, Q5_K, Q4_K, Q5_0, Q4_0, Q2_0,
+IQ4_XS, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S. A file that uses any other format is refused.
+[docs/design.md](docs/design.md#model-files-and-memory) has memory use by file and mode.
 
 ## Options
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--model PATH` | see above | Model file |
-| `--low-mem` | off | Much less memory (see the table), prompts 9–21% slower, identical output |
+| `--low-mem` | off | Least memory. Prompts are processed at 16 bits, one layer's weights expanded at a time: about half as fast as the default |
 | `--draft-model PATH` | none | DSpark draft model (recommended): faster generation through verified drafts, same output distribution |
 | `--draft N` | 7 with a draft model, else 0 | Max tokens drafted per pass (0–7) |
 | `--kv8` | off | 8-bit attention cache for generation: faster at long context, slightly approximate |
 | `--mmproj PATH` | none | Image encoder of the model: accept images in chat requests |
 | `--image-max-tokens N` | 1024 | Scale larger images down to N tokens (1–4096); more tokens keep more detail |
-| `--precise` | off | 16-bit weights at generation instead of 8-bit copies (only matters for Q8_K_XL) |
+| `--precise` | off | 16-bit weights everywhere instead of 8-bit copies: prompts about 30% slower, generation about 25% slower, and the most memory (60–67 GB) |
 | `--ctx N` | 262144 | Context limit in tokens |
 | `--batch N` | 4096 | Prompt-processing batch size |
 | `--host`, `--port` | 127.0.0.1, 8080 | Listen address |
@@ -116,9 +92,9 @@ measured 31 GB at 116K tokens, 33 GB with a draft model).
 
 Which options to use:
 
-- **Less than ~90 GB of memory:** `--low-mem`.
+- **Less than 64 GB of memory:** `--low-mem`.
 - **Always, if you have it:** `--draft-model` with the DSpark draft model for Inkling 2 Mini
-  (`dspark-Inkling-2-Mini-Q8_0.gguf`, 0.5 GB). It gives the largest generation speed-up, most
+  (`Inkling-2-Mini-dspark-Q8_0.gguf`, 0.5 GB). It gives the largest generation speed-up, most
   of all in long conversations and coding agents, and does not change the output distribution.
 - **No draft model at hand:** `--kv8` helps at long context, at a small cost in exactness.
 
@@ -127,41 +103,43 @@ answer text. Pass `reasoning_effort` (`"low"` … `"high"`) in the request to co
 
 ## Speed
 
-Measured on an M5 Max. Expect less on smaller chips, and 10–20% variation with how warm the
-machine is.
+Measured on an M5 Max against llama.cpp on the same weights: a chat prompt of source code of
+the given length, then 160 tokens of greedy generation. Expect less on smaller chips, and
+10–20% variation with how warm the machine is. [docs/design.md](docs/design.md) has the method,
+the comparison with earlier versions and what each option costs.
 
-Prompt processing and generation, default options, against llama.cpp on the same weights:
+Prompt processing and generation with default options (Q8_K_XL and Q4_K_XL are within 3% of
+each other on this server; the llama.cpp columns span both):
 
 | Prompt | Prompt processing | llama.cpp | Generation afterwards | llama.cpp |
 |---|---|---|---|---|
-| 2.4K tokens | 3,150 tok/s | ~870 tok/s | 91 tok/s | 42 tok/s |
-| 40K tokens | 2,600 tok/s | 313 tok/s | 72 tok/s | 36 tok/s |
-| 100K tokens | 1,550–1,600 tok/s | — | 54 tok/s | — |
+| 2.4K tokens | **4,500–4,700 tok/s** | 740–790 tok/s | **92 tok/s** | 40–48 tok/s |
+| 40K tokens | **3,600 tok/s** | 370–375 tok/s | **73 tok/s** | 30–36 tok/s |
+| 100K tokens | **2,200 tok/s** | 236–238 tok/s | **51–53 tok/s** | 21–25 tok/s |
 
-Generation with the long-context options, on coding requests (Q4_K_XL, `--low-mem`, greedy):
+Generation with the long-context options, on coding requests of 400 tokens (Q4_K_XL,
+`--low-mem`, greedy):
 
 | Test | No options | `--kv8` | `--draft-model` |
 |---|---|---|---|
-| 12.5K-token file, explain + write a helper | 82 tok/s | — | 97 tok/s |
-| 12.5K-token file, rewrite a function | 82 tok/s | — | 117–119 tok/s |
-| 116K tokens of source, explain + sketch | 51 tok/s | 61 tok/s | 73 tok/s |
-| 116K tokens of source, rewrite a function | 51 tok/s | 61 tok/s | 82 tok/s |
+| 12.5K-token file, explain + write a helper | 86 tok/s | — | 96–107 tok/s |
+| 12.5K-token file, rewrite a function | 86 tok/s | — | 119–125 tok/s |
+| 119K tokens of source, explain + write a helper | 48–49 tok/s | 61 tok/s | 64 tok/s |
+| 119K tokens of source, rewrite a function | 50 tok/s | 62 tok/s | 96 tok/s |
 
-A follow-up turn that adds ~100 tokens to a cached conversation takes about 0.25 s before the
-first token (0.55 s with `--low-mem`).
+A follow-up turn that adds ~200 tokens to a cached 40K-token conversation takes about 0.25 s
+before the first token (0.6 s with `--low-mem`).
 
 ## Limitations
 
-- One model architecture, one request at a time. Text and images only: no audio or video.
-- Images must be sent inline (base64); remote URLs are refused. EXIF rotation is not applied.
-  Very large settings of `--image-max-tokens` are slow to encode (4 s for 4,000 tokens).
+- One model architecture, one conversation, one request at a time.
+- Text and images only; images must be sent inline (base64).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
-- Default generation is not bit-exact for Q8_K_XL (8-bit copies of its 16-bit tensors;
-  `--precise` turns that off). `--kv8` is an approximation. Drafted generation matches
-  non-drafted generation only to rounding noise, though its sampling distribution is the same.
+- Prompts are processed with 8-bit copies of the weights by default, which is not exact
+  (`--precise` selects 16 bits); `--kv8` is an approximation too.
 - The older `dspark-Inkling-2-Mini-BF16.gguf` draft model layout is rejected.
-- Not done: combining drafting with the 8-bit cache, a cheaper draft run, and a middle memory
-  mode between the two existing ones.
+
+[docs/design.md](docs/design.md#limitations-in-detail) has the details and the measurements.
 
 ## More
 

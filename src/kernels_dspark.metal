@@ -142,6 +142,89 @@ kernel void ds_col(constant DsStepArgs & a, device const float * base, device co
     if (tis == 0) { device float * o = part + tg.x * 4; o[0] = M; o[1] = s; ((device uint *) o)[2] = AM; }
 }
 
+// Fused Markov step: dot(w2_q8[i], markov) + base[step, i] + b2[i] -> softcap -> chunk (max, sum_exp, argmax).
+// Grid: nch threadgroups of 128 threads (4 SIMD groups), 1024 vocab rows per TG.
+// w2_q8 row (272 B): [8 x half scale (16 B)][256 int8 (256 B)] (verbatim Q8_0 blocks).
+kernel void ds_w2_col_q8(constant DsStepArgs & a, device const uchar * w2, device const float * markov,
+                         device const float * base, device const float * b2, device float * part,
+                         uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                         ushort sg [[simdgroup_index_in_threadgroup]], ushort tis [[thread_index_in_simdgroup]]) {
+    threadgroup float4 mk4[64];
+    threadgroup float sv[1024];
+    threadgroup float sm[4];
+    threadgroup uint sam[4];
+    threadgroup float ss[4];
+
+    if (tid < 64) {
+        device const float4 * mp = (device const float4 *) markov;
+        mk4[tid] = mp[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint c0 = tg.x * 1024u;
+    const uint grp = tid >> 3, lane = tid & 7u;
+    device const float * brow = base + (ulong) a.step * a.hStride;
+
+    for (uint k = 0; k < 64; ++k) {
+        const uint j = k * 16u + grp;
+        const uint r = c0 + j;
+        if (r < a.vocab) {
+            device const uchar * row = w2 + (ulong) r * 272u;
+            const float sc = float(((device const half *) row)[lane]);
+            device const packed_char4 * qp = (device const packed_char4 *) (row + 16u + lane * 32u);
+            float s = 0;
+            #pragma unroll
+            for (uint c = 0; c < 8; ++c) {
+                s += dot(float4(char4(qp[c])), mk4[lane * 8u + c]);
+            }
+            s *= sc;
+            s += simd_shuffle_xor(s, 4);
+            s += simd_shuffle_xor(s, 2);
+            s += simd_shuffle_xor(s, 1);
+            if (lane == 0) {
+                float x = brow[r] + s + b2[r];
+                if (a.cap > 0) x = a.cap * tanh(x / a.cap);
+                sv[j] = x;
+            }
+        } else if (lane == 0) {
+            sv[j] = -1e30f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m = -1e30f;
+    uint am = 0xffffffffu;
+    float v[8];
+    for (uint k = 0; k < 8; ++k) {
+        const uint j = k * 128u + tid;
+        const float x = sv[j];
+        v[k] = x;
+        if (x > m) { m = x; am = c0 + j; }
+    }
+    const float m_sg = simd_max(m);
+    const uint am_sg = simd_min(m == m_sg ? am : 0xffffffffu);
+    if (tis == 0) { sm[sg] = m_sg; sam[sg] = am_sg; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float M = sm[0]; uint AM = sam[0];
+    for (uint g = 1; g < 4; ++g) {
+        if (sm[g] > M || (sm[g] == M && sam[g] < AM)) { M = sm[g]; AM = sam[g]; }
+    }
+    float sum = 0;
+    for (uint k = 0; k < 8; ++k) {
+        const uint j = k * 128u + tid;
+        if (c0 + j < a.vocab) sum += exp(v[k] - M);
+    }
+    sum = simd_sum(sum);
+    if (tis == 0) ss[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        device float * o = part + tg.x * 4;
+        o[0] = M;
+        o[1] = ss[0] + ss[1] + ss[2] + ss[3];
+        ((device uint *) o)[2] = AM;
+    }
+}
+
 // reduce the chunk partials: token of this step and its probability
 kernel void ds_pick(constant DsStepArgs & a, device const float * part, device uint * toks, device float * probs,
                     ushort tis [[thread_index_in_threadgroup]]) {
