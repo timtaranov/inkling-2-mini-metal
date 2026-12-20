@@ -1,7 +1,8 @@
 // Inkling-2-Mini inference engine for Apple M5 Max (Metal).
 //
 // Two execution paths share one set of weights and one recurrent state:
-//   * prefill  - batched prompt processing built on Metal Performance Primitives GEMM (FP16 weights)
+//   * prefill  - batched prompt processing built on Metal Performance Primitives GEMM: Hadamard-rotated INT8
+//                weights by default (Metal 4.1, lossy), FP16 with --precise or --low-mem
 //   * decode   - single-token generation with fused, bandwidth-bound mat-vec kernels (NVFP4 / FP16 weights)
 //
 // Architecture notes (matching the reference graph):
@@ -892,6 +893,10 @@ void EngineImpl::load_hparams(const GGUF & g) {
 void EngineImpl::build_library() {
     NSString * src = [[NSString alloc] initWithBytes:kernels_metal_src length:kernels_metal_src_len encoding:NSUTF8StringEncoding];
     MTLCompileOptions * o = [MTLCompileOptions new];
+    if (@available(macOS 27.0, *)) {
+    } else {
+        throw std::runtime_error("engine: this build needs macOS 27 or later (its kernels use Metal 4.1)");
+    }
     o.languageVersion = MTLLanguageVersion4_1;
     o.preprocessorMacros = @{
         @"D": @(hp.D), @"NH": @(hp.NH), @"NKV": @(hp.NKV), @"DH": @(hp.DH), @"NREL": @(hp.NREL), @"NEXP": @(hp.NEXP),
@@ -1028,7 +1033,8 @@ void EngineImpl::load_weights(const GGUF & g) {
         return out;
     };
 
-    fastPrefill = !opt.low_mem && !getenv("INK_FP16_PREFILL");
+    // 8-bit prompt processing, unless memory is short (--low-mem) or exact weights were asked for (--precise)
+    fastPrefill = !opt.low_mem && opt.q8 && !getenv("INK_FP16_PREFILL");
 
     // ue4m3 scale table
     bScaleTab = new_buf(256 * 4);
@@ -2235,8 +2241,11 @@ void EngineImpl::ds_load(const std::string & path) {
             const GGTensor & tk = g.get(p + "attn_k.weight");
             const GGTensor & tv = g.get(p + "attn_v.weight");
             const size_t totR = DQ + 2 * DKV;
-            if (tq.nelements() != DQ * D || tk.nelements() != DKV * D || tv.nelements() != DKV * D)
-                throw std::runtime_error("engine: unexpected draft qkv tensor shape");
+            auto ok = [&](const GGTensor & t, size_t rows) {
+                return t.dims.size() == 2 && t.dims[0] == (size_t) D && t.dims[1] == rows && dequant_supported(t.type);
+            };
+            if (!ok(tq, DQ) || !ok(tk, DKV) || !ok(tv, DKV))
+                throw std::runtime_error("engine: unexpected draft tensor " + p + "attn_q/k/v.weight");
             L.wqkv.q8t = true;
             L.wqkv.w = new_buf(((totR + 63) & ~(size_t) 63) * (D + D / 16) + 65536);
             memset(L.wqkv.w.contents, 0, L.wqkv.w.length);
@@ -2973,6 +2982,9 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
         std::vector<int32_t> warm(96);
         for (size_t i = 0; i < warm.size(); ++i) warm[i] = (int32_t) (1000 + 37 * i);
         @autoreleasepool {
+            // a batch of up to 64 tokens uses its own 8-bit matmul kernel: build it too, or the first short
+            // follow-up turn pays for that
+            if (fastPrefill) { forward_batch(warm.data(), 40, 0, true); reset(); }
             forward_batch(warm.data(), (int) warm.size(), 0, true);
             seq = warm;
             for (int i = 0; i < 3; ++i) { decode_token(warm[i], (int) seq.size()); seq.push_back(warm[i]); }
