@@ -32,7 +32,7 @@ mkdir -p models                                   # put these files here:
 #   Inkling-2-Mini-dspark-Q8_0.gguf    its DSpark draft model, 0.5 GB
 #   Inkling-2-Mini-mmproj-BF16.gguf    its image encoder, 0.6 GB
 
-./inkling-server --model models/Inkling-2-Mini-UD-Q8_K_XL.gguf  \
+./inkling-server --verbose --model models/Inkling-2-Mini-UD-Q8_K_XL.gguf  \
                  --low-mem \  # remove this option for better performance
                  --draft-model models/Inkling-2-Mini-dspark-Q8_0.gguf \
                  --mmproj models/Inkling-2-Mini-mmproj-BF16.gguf
