@@ -32,8 +32,8 @@ mkdir -p models                                   # put these files here:
 #   Inkling-2-Mini-dspark-Q8_0.gguf    its DSpark draft model, 0.5 GB
 #   Inkling-2-Mini-mmproj-BF16.gguf    its image encoder, 0.6 GB
 
-./inkling-server --verbose --model models/Inkling-2-Mini-UD-Q8_K_XL.gguf  \
-                 --low-mem \  # remove this option for better performance
+# --low-mem keeps memory at about 34 GB; leave it out for prompts twice as fast (about 50 GB)
+./inkling-server --verbose --model models/Inkling-2-Mini-UD-Q8_K_XL.gguf --low-mem \
                  --draft-model models/Inkling-2-Mini-dspark-Q8_0.gguf \
                  --mmproj models/Inkling-2-Mini-mmproj-BF16.gguf
 ```
@@ -94,7 +94,7 @@ Which options to use:
 
 - **Less than 64 GB of memory:** `--low-mem`.
 - **Always, if you have it:** `--draft-model` with the DSpark draft model for Inkling 2 Mini
-  (`dspark-Inkling-2-Mini-Q8_0.gguf`, 0.5 GB). It gives the largest generation speed-up, most
+  (`Inkling-2-Mini-dspark-Q8_0.gguf`, 0.5 GB). It gives the largest generation speed-up, most
   of all in long conversations and coding agents, and does not change the output distribution.
 - **No draft model at hand:** `--kv8` helps at long context, at a small cost in exactness.
 

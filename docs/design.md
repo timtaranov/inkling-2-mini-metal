@@ -134,7 +134,7 @@ turns do not pay for it again.
   over teacher-forced steps, the size of difference that flipped expert choices at near-ties
   produce in this model.
 
-### `--draft-model ../dspark-Inkling-2-Mini-Q8_0.gguf`
+### `--draft-model ../Inkling-2-Mini-dspark-Q8_0.gguf`
 
 The DSpark draft model is a 3-block companion model. It guesses up to 7 next tokens from the main
 model's hidden states, and one multi-token pass of the main model checks them. A drafted token is

@@ -57,7 +57,7 @@ void usage(const char * prog, const std::string & default_model) {
            "  --kv8            generate from an 8-bit copy of the attention cache: faster at long context\n"
            "                   (tens of thousands of tokens), slightly approximate\n"
            "  --draft-model PATH, -md PATH\n"
-           "                   DSpark draft model (e.g. ../dspark-Inkling-2-Mini-Q8_0.gguf): it drafts the next\n"
+           "                   DSpark draft model (e.g. ../Inkling-2-Mini-dspark-Q8_0.gguf): it drafts the next\n"
            "                   tokens and one multi-token pass verifies them.  Faster generation, most of all\n"
            "                   at long context and on output that repeats code; same output distribution\n"
            "  --draft N        max tokens drafted per pass, 0-7 (default 7 with --draft-model, else 0).  Without\n"
