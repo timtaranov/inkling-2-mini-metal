@@ -205,6 +205,8 @@ static inline void run_gemm_i8(constant GemmArgs & a, device int8_t * Bp, device
     auto cF = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
     #pragma unroll
     for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        // the validity test has to stay: without it the result depends on how a batch is cut into tiles
+        // (an extended prompt then differs from a fresh one, see --cachetest)
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
             cF[i] = float(cT[i]) * (tsw[min((ushort) idx[0], (ushort) 127)] * tsx[min((ushort) idx[1], (ushort) (TN - 1))]);
@@ -249,6 +251,8 @@ kernel void k_gemm_moe_i8(constant MoeArgs & a, device int8_t * Xg, device const
     auto cF = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
     #pragma unroll
     for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        // the validity test has to stay: without it the result depends on how a batch is cut into tiles
+        // (an extended prompt then differs from a fresh one, see --cachetest)
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
             cF[i] = float(cT[i]) * (tsw[min((ushort) idx[0], (ushort) 127)] * tsx[min((ushort) idx[1], (ushort) 63)]);
