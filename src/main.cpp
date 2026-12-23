@@ -52,10 +52,13 @@ void usage(const char * prog, const std::string & default_model) {
            "  --precise        use the original 16-bit weights everywhere instead of 8-bit copies: about 25%%\n"
            "                   slower generation, prompts about 30%% slower, 60-67 GB of memory unless\n"
            "                   combined with --low-mem\n"
-           "  --low-mem        process prompts at 16 bits, expanding expert weights per layer instead of\n"
-           "                   keeping 8-bit copies of all layers (18-32 GB, prompts about half as fast)\n"
-           "  --kv8            generate from an 8-bit copy of the attention cache: faster at long context\n"
-           "                   (tens of thousands of tokens), slightly approximate\n"
+           "  --gen4           generation reads 4-bit copies of the attention projections instead of 8-bit:\n"
+           "                   6-8%% faster, clearly less accurate (ignored with --precise)\n"
+           "  --low-mem        make the 8-bit expert copies for prompts layer by layer instead of keeping\n"
+           "                   them all: 16-23 GB, prompts about 40%% slower; with --precise, 16-bit copies\n"
+           "  --no-kv8         generate from the 16-bit attention cache instead of an 8-bit copy of it: slower\n"
+           "                   at long context (tens of thousands of tokens), slightly more accurate\n"
+           "  --kv8            use the 8-bit copy: the default, except with --precise\n"
            "  --draft-model PATH, -md PATH\n"
            "                   DSpark draft model (e.g. ../Inkling-2-Mini-dspark-Q8_0.gguf): it drafts the next\n"
            "                   tokens and one multi-token pass verifies them.  Faster generation, most of all\n"
@@ -93,6 +96,7 @@ int main(int argc, char ** argv) {
     const std::string exe_dir = executable_dir(argv[0]);
     std::string model;
     bool draft_given = false;   // --draft N was passed (so --draft 0 with a draft model means no drafting)
+    bool kv8_given = false;     // --kv8 or --no-kv8 was passed (without either, --precise turns it off)
     ink::EngineOptions eopt;
     ink::ServerOptions sopt;
     ink::VisionOptions vopt;
@@ -138,7 +142,10 @@ int main(int argc, char ** argv) {
         } else if (arg == "--low-mem") {
             eopt.low_mem = true;
         } else if (arg == "--kv8") {
-            eopt.kv8 = true;
+            eopt.kv8 = kv8_given = true;
+        } else if (arg == "--no-kv8") {
+            eopt.kv8 = false;
+            kv8_given = true;
         } else if (arg == "--draft-model" || arg == "-md") {
             eopt.draft_model = value();
         } else if (arg == "--draft") {
@@ -152,6 +159,8 @@ int main(int argc, char ** argv) {
             if (vopt.max_tokens > 4096) vopt.max_tokens = 4096;
         } else if (arg == "--precise") {
             eopt.q8 = false;
+        } else if (arg == "--gen4") {
+            eopt.gen4 = true;
         } else if (arg == "--alias") {
             sopt.alias = value();
         } else if (arg == "--api-key") {
@@ -168,6 +177,7 @@ int main(int argc, char ** argv) {
     }
 
     if (!eopt.draft_model.empty() && !draft_given) eopt.draft = 7;
+    if (!eopt.q8 && !kv8_given) eopt.kv8 = false;
 
     // no --model: the environment, then the default file in the usual places
     if (model.empty()) {
@@ -206,9 +216,9 @@ int main(int argc, char ** argv) {
             const bool keep16 = !eopt.low_mem && !eopt.q8;     // --precise keeps 16-bit copies of the experts
             if (!eopt.low_mem && gb < (keep16 ? 80 : 60))
                 fprintf(stderr, "warning: this Mac has %.0f GB of memory; without --low-mem the server needs %s GB.\n"
-                                "         Consider --low-mem (18-32 GB, prompts about half as fast).\n", gb, keep16 ? "60-67" : "39-47");
+                                "         Consider --low-mem (16-23 GB, prompts about 40%% slower).\n", gb, keep16 ? "60-67" : "39-47");
             else if (eopt.low_mem && gb < 30)
-                fprintf(stderr, "warning: this Mac has %.0f GB of memory; --low-mem needs 18-32 GB depending on the model file.\n", gb);
+                fprintf(stderr, "warning: this Mac has %.0f GB of memory; --low-mem needs 16-23 GB depending on the model file.\n", gb);
         }
     }
 

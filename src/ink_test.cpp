@@ -35,7 +35,7 @@ static void compare(const float * a, const float * b, int n, const char * what) 
 
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s model.gguf tokens.txt [--ref f] [--greedy n] [--batch n] [--repeat n] [--split k]\n", argv[0]); return 1; }
-    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, cachetest = false, q8 = true; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0; bool lowmem = false, kv8 = false; int draft = 0; std::string dmodel;
+    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, cachetest = false, q8 = true, gen4 = false; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0; bool lowmem = false, kv8 = true, kv8Given = false; int draft = 0; std::string dmodel;
     std::string mtmdRef, mmproj, image;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
@@ -50,8 +50,10 @@ int main(int argc, char ** argv) {
         else if (a == "--after-gen") aftergen = atoi(argv[++i]);
         else if (a == "--sleep-ms") sleepms = atoi(argv[++i]);
         else if (a == "--precise") q8 = false;
+        else if (a == "--gen4") gen4 = true;
         else if (a == "--low-mem") lowmem = true;
-        else if (a == "--kv8") kv8 = true;
+        else if (a == "--kv8") kv8 = kv8Given = true;
+        else if (a == "--no-kv8") { kv8 = false; kv8Given = true; }
         else if (a == "--draft") draft = atoi(argv[++i]);
         else if (a == "--draft-model") dmodel = argv[++i];
         else if (a == "--tf-dump") tfdump = argv[++i];
@@ -61,10 +63,11 @@ int main(int argc, char ** argv) {
         else if (a == "--mmproj") mmproj = argv[++i];
         else if (a == "--image") image = argv[++i];
     }
+    if (!q8 && !kv8Given) kv8 = false;   // as the server does
     std::vector<int32_t> toks; { std::ifstream f(argv[2]); long long t; while (f >> t) toks.push_back((int32_t) t); }
     try {
         ink::GGUF gguf(argv[1]);
-        ink::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.q8 = q8; opt.low_mem = lowmem; opt.kv8 = kv8; opt.draft = draft; opt.draft_model = dmodel;
+        ink::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.q8 = q8; opt.gen4 = gen4; opt.low_mem = lowmem; opt.kv8 = kv8; opt.draft = draft; opt.draft_model = dmodel;
         double t0 = now_s();
         auto eng = ink::Engine::create(gguf, opt);
         printf("load: %.2fs, %zu prompt tokens\n", now_s() - t0, toks.size());
