@@ -90,13 +90,16 @@ kernel void ds_act(constant CountArgs & a, device const float * G, device const 
 }
 
 // ---- Markov head, one block position per step (all on the GPU: the chosen token feeds the next step)
+// probs[0] holds the running joint probability across steps; once it drops below minJoint, remaining
+// steps short-circuit immediately without reading dsJoint (7.8 MB) or dsW2 (55 MB).
 #define DSR 256                 // rank of the Markov head
-struct DsStepArgs { uint step; uint vocab; uint hStride; float cap; };
+struct DsStepArgs { uint step; uint vocab; uint hStride; float cap; float minJoint; uint pad0; uint pad1; uint pad2; };
 
 // joint input u = [state (R) | w1[prev] (R) | hidden of this block row (D) | f_rnn (D)]
 kernel void ds_joint_in(constant DsStepArgs & a, device const float * state, device const half * w1, device const uint * toks,
-                        device const float * hidden, device const float * frnn, device float * u, uint gid [[thread_position_in_grid]]) {
-    if (gid >= 2 * DSR + 2 * D) return;
+                        device const float * hidden, device const float * frnn, device const float * probs, device float * u,
+                        uint gid [[thread_position_in_grid]]) {
+    if (probs[0] < a.minJoint || gid >= 2 * DSR + 2 * D) return;
     float v;
     if (gid < DSR) v = state[gid];
     else if (gid < 2 * DSR) v = float(w1[(ulong) toks[a.step - 1] * DSR + gid - DSR]);
@@ -105,10 +108,30 @@ kernel void ds_joint_in(constant DsStepArgs & a, device const float * state, dev
     u[gid] = v;
 }
 
+// joint matvec with early-exit: 2 rows per SIMD group, K = 2*DSR + 2*D
+kernel void ds_joint_mv(constant DsStepArgs & a, device const half * W, device const float * x, device const float * probs,
+                        device float * y, uint3 tg [[threadgroup_position_in_grid]], ushort tis [[thread_index_in_threadgroup]]) {
+    if (probs[0] < a.minJoint) return;
+    const uint r0 = tg.x * 2;
+    const uint K4 = (2 * DSR + 2 * D) / 4;
+    device const half4 * w0 = (device const half4 *) (W + (ulong) r0 * (2 * DSR + 2 * D));
+    device const half4 * w1 = w0 + K4;
+    device const float4 * xv = (device const float4 *) x;
+    float s0 = 0, s1 = 0;
+    for (uint i = tis; i < K4; i += SW) {
+        const float4 v = xv[i];
+        s0 += dot(float4(w0[i]), v);
+        s1 += dot(float4(w1[i]), v);
+    }
+    s0 = simd_sum(s0);
+    s1 = simd_sum(s1);
+    if (tis == 0) { y[r0] = s0; y[r0 + 1] = s1; }
+}
+
 // joint = [gate | cand | markov] pre-activations (+ bias): state = gate * state + (1 - gate) * cand
-kernel void ds_gate(constant DsStepArgs & a, device const float * joint, device const float * bias, device float * state, device float * markov,
-                    uint gid [[thread_position_in_grid]]) {
-    if (gid >= DSR) return;
+kernel void ds_gate(constant DsStepArgs & a, device const float * joint, device const float * bias, device const float * probs,
+                    device float * state, device float * markov, uint gid [[thread_position_in_grid]]) {
+    if (probs[0] < a.minJoint || gid >= DSR) return;
     const float gate = 1.0f / (1.0f + exp(-(joint[gid] + bias[gid])));
     const float cand = tanh(joint[DSR + gid] + bias[DSR + gid]);
     state[gid] = cand + gate * (state[gid] - cand);
@@ -146,9 +169,10 @@ kernel void ds_col(constant DsStepArgs & a, device const float * base, device co
 // Grid: nch threadgroups of 128 threads (4 SIMD groups), 1024 vocab rows per TG.
 // w2_q8 row (272 B): [8 x half scale (16 B)][256 int8 (256 B)] (verbatim Q8_0 blocks).
 kernel void ds_w2_col_q8(constant DsStepArgs & a, device const uchar * w2, device const float * markov,
-                         device const float * base, device const float * b2, device float * part,
+                         device const float * base, device const float * b2, device const float * probs, device float * part,
                          uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]], ushort tis [[thread_index_in_simdgroup]]) {
+    if (probs[0] < a.minJoint) return;
     threadgroup float4 mk4[64];
     threadgroup float sv[1024];
     threadgroup float sm[4];
@@ -225,9 +249,107 @@ kernel void ds_w2_col_q8(constant DsStepArgs & a, device const uchar * w2, devic
     }
 }
 
+// Fused Markov step (4-bit affine w2): 160 B/row = [8 x half2 (a, b) (32 B)][128 packed uint4b bytes] (32 MB vs 55 MB).
+// w = a * q + b, q in [0..15] (low nibble = even element, high nibble = odd element).
+kernel void ds_w2_col_n4(constant DsStepArgs & a, device const uchar * w2, device const float * markov,
+                         device const float * base, device const float * b2, device const float * probs, device float * part,
+                         uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                         ushort sg [[simdgroup_index_in_threadgroup]], ushort tis [[thread_index_in_simdgroup]]) {
+    if (probs[0] < a.minJoint) return;
+    threadgroup float4 mk4[64];
+    threadgroup float mkSum[8];
+    threadgroup float sv[1024];
+    threadgroup float sm[4];
+    threadgroup uint sam[4];
+    threadgroup float ss[4];
+
+    if (tid < 64) {
+        device const float4 * mp = (device const float4 *) markov;
+        mk4[tid] = mp[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 8) {
+        float4 acc = 0;
+        for (uint c = 0; c < 8; ++c) acc += mk4[tid * 8u + c];
+        mkSum[tid] = acc.x + acc.y + acc.z + acc.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint c0 = tg.x * 1024u;
+    const uint grp = tid >> 3, lane = tid & 7u;
+    const float msum = mkSum[lane];
+    device const float * brow = base + (ulong) a.step * a.hStride;
+
+    for (uint k = 0; k < 64; ++k) {
+        const uint j = k * 16u + grp;
+        const uint r = c0 + j;
+        if (r < a.vocab) {
+            device const uchar * row = w2 + (ulong) r * 160u;
+            const float2 ab = float2(((device const half2 *) row)[lane]);
+            device const uint * qp = (device const uint *) (row + 32u + lane * 16u);
+            float s = 0;
+            #pragma unroll
+            for (uint c = 0; c < 4; ++c) {
+                const uint v = qp[c];
+                const float4 xa = mk4[lane * 8u + 2u * c], xb = mk4[lane * 8u + 2u * c + 1u];
+                const float4 xe = float4(xa.x, xa.z, xb.x, xb.z), xo = float4(xa.y, xa.w, xb.y, xb.w);
+                s += dot(float4(as_type<uchar4>(v & 0x0F0F0F0Fu)), xe) + dot(float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)), xo);
+            }
+            s = s * ab.x + msum * ab.y;
+            s += simd_shuffle_xor(s, 4);
+            s += simd_shuffle_xor(s, 2);
+            s += simd_shuffle_xor(s, 1);
+            if (lane == 0) {
+                float x = brow[r] + s + b2[r];
+                if (a.cap > 0) x = a.cap * tanh(x / a.cap);
+                sv[j] = x;
+            }
+        } else if (lane == 0) {
+            sv[j] = -1e30f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m = -1e30f;
+    uint am = 0xffffffffu;
+    float v[8];
+    for (uint k = 0; k < 8; ++k) {
+        const uint j = k * 128u + tid;
+        const float x = sv[j];
+        v[k] = x;
+        if (x > m) { m = x; am = c0 + j; }
+    }
+    const float m_sg = simd_max(m);
+    const uint am_sg = simd_min(m == m_sg ? am : 0xffffffffu);
+    if (tis == 0) { sm[sg] = m_sg; sam[sg] = am_sg; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float M = sm[0]; uint AM = sam[0];
+    for (uint g = 1; g < 4; ++g) {
+        if (sm[g] > M || (sm[g] == M && sam[g] < AM)) { M = sm[g]; AM = sam[g]; }
+    }
+    float sum = 0;
+    for (uint k = 0; k < 8; ++k) {
+        const uint j = k * 128u + tid;
+        if (c0 + j < a.vocab) sum += exp(v[k] - M);
+    }
+    sum = simd_sum(sum);
+    if (tis == 0) ss[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        device float * o = part + tg.x * 4;
+        o[0] = M;
+        o[1] = ss[0] + ss[1] + ss[2] + ss[3];
+        ((device uint *) o)[2] = AM;
+    }
+}
+
 // reduce the chunk partials: token of this step and its probability
 kernel void ds_pick(constant DsStepArgs & a, device const float * part, device uint * toks, device float * probs,
                     ushort tis [[thread_index_in_threadgroup]]) {
+    if (probs[0] < a.minJoint) {
+        if (tis == 0) { toks[a.step] = 0; probs[a.step] = 0.0f; }
+        return;
+    }
     const uint nch = (a.vocab + 1023) / 1024;
     float m = -1e30f;
     uint am = 0xffffffffu;
@@ -241,5 +363,10 @@ kernel void ds_pick(constant DsStepArgs & a, device const float * part, device u
     float s = 0;
     for (uint c = tis; c < nch; c += SW) s += part[c * 4 + 1] * exp(part[c * 4] - M);
     s = simd_sum(s);
-    if (tis == 0) { toks[a.step] = AM; probs[a.step] = 1.0f / s; }
+    if (tis == 0) {
+        const float p = 1.0f / s;
+        toks[a.step] = AM;
+        probs[a.step] = p;
+        probs[0] *= p;
+    }
 }
