@@ -9,39 +9,36 @@ machine, an M5 Max with 128 GB.
 All figures were measured on this machine. They vary by 10–20% with how warm the machine is:
 the GPU slows under sustained load.
 
-**Method.** Measured on 2026-12-23: a chat prompt of source code (llama.cpp's own, at
+**Method.** Measured on 2026-12-25: a chat prompt of source code (llama.cpp's own, at
 `f863e4313`) with one of two requests, then 160 greedy tokens, one server after the other with
-20–40-second pauses. Prompt speeds are those of the first request, whose prompt is evaluated whole; at
-40K and 100K the second one reuses the first one's cache. Each case of the README tables was run once
-with the final defaults; earlier runs of the same day without the 8-bit attention cache gave the same
-prompt speeds within 6%. The llama.cpp figures (build `f863e4313`,
+pauses. Prompt speeds are those of the first request, whose prompt is evaluated whole, without a draft
+model; at 40K and 100K the second one reuses the first one's cache. The 2.4K-token requests were run
+twice, the longer ones once. The llama.cpp figures (build `f863e4313`,
 `llama-server`, all layers on the GPU) are from 2026-12-20 for Q8_K_XL and Q4_K_XL, and from
 2026-12-23 for Q2_K_XL and for its draft-model runs (`--spec-type draft-dspark` with the same draft
 file). llama.cpp loads Q8_K_XL through the converted copy described under Validation. The tables are
 in the [README](../README.md#speed).
 
-**Against v0.3.0** without options (2.4K and 40K tokens run again on 2026-12-23, 100K on 2026-12-20):
+**Against v0.4.0**, both run on 2026-12-25 with Q4_K_XL:
 
-| File, prompt | Prompt processing | v0.3.0 | Generation afterwards | v0.3.0 |
-|---|---|---|---|---|
-| Q8_K_XL, 2.4K tokens | 5,100–5,390 tok/s | 4,690 | 94 tok/s | 93 |
-| Q8_K_XL, 40K tokens | 4,590–4,640 tok/s | 3,650 | 83 tok/s | 74 |
-| Q8_K_XL, 100K tokens | 3,270–3,320 tok/s | 2,215 | 70 tok/s | 51–53 |
-| Q4_K_XL, 2.4K tokens | 5,360–5,380 tok/s | 4,700 | 94 tok/s | 93 |
-| Q4_K_XL, 40K tokens | 4,570–4,620 tok/s | 3,630 | 82 tok/s | 74 |
-| Q4_K_XL, 100K tokens | 3,180–3,350 tok/s | 2,220 | 69–70 tok/s | 51–53 |
+| | v0.4.0 | now |
+|---|---|---|
+| Prompt, 2.4K tokens | 4,480–5,070 tok/s | 4,190–4,470 tok/s |
+| Prompt, 40K tokens | 4,600–4,630 tok/s | 4,030–4,220 tok/s |
+| Generation, 2.4K / 40K tokens | 93–94 / 82 tok/s | 93–94 / 82 tok/s |
+| Generation with the draft model, 2.4K / 40K | 109–118 / 107–123 tok/s | 104–134 / 112–127 tok/s |
+| Memory after 2.4K tokens | 48 GB | 35 GB |
 
-Prompts are 1.1x as fast at 2.4K tokens, 1.3x at 40K and 1.4–1.5x at 100K; generation is 1.1x as fast at
-40K and 1.3–1.4x at 100K, mostly because v0.3.0 read the 16-bit attention cache by default. In later runs that followed
-other work closely, 40K-token prompts ran at 4,150 tok/s (v0.3.0: 3,320).
+Prompts are 5–10% slower and take 13 GB less memory: the expert layers that run once per token no
+longer have kept 8-bit copies. The day matters more than that: v0.4.0 had measured 5,360 tok/s at 2.4K
+tokens on 2026-12-23.
 
-With `--precise` prompts run at 3,380 tok/s at 2.4K tokens and 2,790 at 40K (Q8_K_XL), and
-generation at 70 and 61 tok/s. With `--low-mem` (Q4_K_XL) prompts run at 2,850 and 2,840 tok/s
-(v0.3.0: 2,330 and 2,300); generation is as in the table.
+**Other modes** (Q4_K_XL, 2.4K / 40K tokens): `--low-mem` prompts run at 3,670 / 3,880 tok/s with
+unchanged generation; `--precise` prompts at 3,460 / 3,130 tok/s and generation at 74 / 60–62 tok/s.
 
-A follow-up turn that adds ~200 tokens to a cached 40K-token conversation takes 0.21 s before the
-first token (v0.3.0: 0.22 s; `--precise` 0.29 s; `--low-mem` 0.51–0.53 s, was 0.62 s), and 0.16–0.19 s
-on a short conversation. Sending the same prompt again takes a few milliseconds.
+A follow-up turn that adds 70 tokens to a cached 41K-token conversation takes 0.17 s before the
+first token, in every mode; 400 tokens at 102K take 0.35 s. Sending the same prompt again takes a few
+milliseconds.
 
 **Generation slows as the context grows**, because 8 of the 48 block evaluations per token use
 full attention and read the cached keys and values of every position. In real agent sessions with
@@ -50,30 +47,24 @@ the 8-bit cache (`--kv8`, the default) both attack that; see below.
 
 ## Model files and memory
 
-Memory is the process footprint after a 2.4K-token request; generation and prompt speed are from
-the same request (no draft model):
+Memory is the process footprint after 2.4K-token requests, without a draft model:
 
-| File | Generation | Prompt, 2.4K tokens | Memory | with `--low-mem` | with `--precise` |
+| File | Default | `--fast` | `--low-mem` | `--precise` | Default, after 100K tokens |
 |---|---|---|---|---|---|
-| UD-Q8_K_XL | 94 tok/s | 5,100 tok/s | 47 GB | 23 GB | 64 GB |
-| UD-Q4_K_XL | 94 tok/s | 5,380 tok/s | 47 GB | 23 GB | 64 GB |
-| UD-Q4_K_M | 94–95 tok/s | 5,370 tok/s | 46 GB | 22 GB | 66 GB |
-| Uncensored-AD-Q4_K | 91–92 tok/s | 5,370 tok/s | 46 GB | 23 GB | 67 GB |
-| UD-Q2_K_XL | 95 tok/s | 5,350 tok/s | 39 GB | 16 GB | 60 GB |
+| UD-Q8_K_XL | 35 GB | 34 GB | 22 GB | 25 GB | 46 GB |
+| UD-Q4_K_XL | 35 GB | 34 GB | 23 GB | 22 GB | 46 GB |
+| UD-Q2_K_XL | 27 GB | 27 GB | 15 GB | 15 GB | 39 GB |
 
-- **The smaller files are not faster.** Prompt processing uses 8-bit (or 16-bit) copies of the
-  weights whatever the file holds, and at generation the experts are only about half of what is
+- **The smaller files are not faster.** At generation the experts are only about half of what is
   read per token; the rest is attention weights and the output head, which generation reads as
-  8-bit copies with every file. What the smaller files save is disk space and, with `--low-mem`,
-  memory.
-- **By mode:** `--low-mem` prompts run at 2,690–2,880 tok/s with every file and generation is
-  unchanged; `--precise` prompts run at 3,200–3,450 tok/s and generation at 70–75 tok/s.
-- **Context** adds 12–13 GB at 100K tokens (59 GB with Q8_K_XL and Q4_K_XL, 52 GB with Q2_K_XL,
-  including a short conversation set aside), and 3 GB more with the draft model.
+  8-bit (or, with `--fast`, 4-bit) copies with every file. What the smaller files save is disk space and memory.
+- **Every expert tensor is stored once,** in the packed form that generation reads. On top of that the default
+  keeps 8-bit copies of the experts of the 12 blocks that run three times per token (12 GB).
+- **The draft model** adds 1–2 GB at short context and 3–4 GB at 100K tokens.
 - **Conversations set aside** (see [How it works](#how-it-works)) add up to 12 GB, 6 GB or 3 GB
   depending on the Mac and the mode.
-- The server warns at start-up when the Mac has less than 60 GB (80 GB with `--precise`) and
-  `--low-mem` was not given, or less than 30 GB with it.
+- The server warns at start-up when the Mac has less than 48 GB and neither `--low-mem` nor
+  `--precise` was given, or less than 28 GB in any mode.
 
 ## Running the server
 
@@ -111,42 +102,39 @@ turns do not pay for it again.
 
 ### The three ways to process a prompt
 
-| | Weights used for prompts | Prompt speed, 2.4K / 40K tokens | Output |
+| | Experts in prompts | Prompt speed, 2.4K / 40K tokens (Q4_K_XL) | Output |
 |---|---|---|---|
-| default | 8-bit copies of experts and attention projections, kept | 5,100–5,390 / 4,640 tok/s | approximate, see below |
-| `--low-mem` | the same 8-bit copies, but those of the experts are made in a 1 GB scratch buffer right before each layer runs, only for the experts the batch selected | 2,690–2,880 / 2,840 tok/s | as the default |
-| `--precise` | 16-bit copies of the experts, kept (49 GB) | 3,380 / 2,790 tok/s | exact arithmetic |
+| default | 8-bit copies, kept for the 12 blocks that run three times, made in a 1 GB scratch buffer for the other 12 | 4,400 / 4,220 tok/s | approximate, see below |
+| `--low-mem` | 8-bit copies, made in the scratch buffer for every block | 3,670 / 3,880 tok/s | as the default |
+| `--precise` | the packed weights, unpacked to 16 bits inside the multiply | 3,460 / 3,130 tok/s | 16-bit arithmetic |
 
-- **`--low-mem --precise`** expands each layer's experts to 16 bits in a 2 GB scratch buffer: the
-  accuracy of `--precise` without its memory. Up to v0.3.0 `--low-mem` alone worked at 16 bits.
-  `INK_FP16_PREFILL=1` selects 16-bit prompts without the other effect of `--precise`.
-- **`--precise`** also makes generation use 16-bit weights instead of 8-bit copies (see below),
-  which slows it by about 25% with every file.
-- **`--low-mem`** costs prompt speed and follow-up latency: a follow-up turn that adds ~200
-  tokens takes 0.52 s instead of 0.21 s. It keeps no 16-bit weights at all; tensors that a file
-  stores as 16-bit (the last four expert layers of Q8_K_XL) are held as 8-bit copies. Generation
-  speed is unchanged.
+- **The attention projections** are kept as 8-bit copies in the first two modes and as 16-bit ones with `--precise`.
+- **Short batches use 16-bit experts in every mode:** below 768 tokens for blocks with kept copies and
+  below 1,536 for the others. So the same tokens can give slightly different logits depending on how many arrive
+  together: a 300-token extension of a 2.4K-token prompt differs from evaluating the whole prompt at once
+  (same next token).
+- **`--precise`** also makes generation use the file's own or 16-bit weights instead of 8-bit copies (see below),
+  which slows it by 20–30%. `INK_FP16_PREFILL=1` selects 16-bit prompts without that,
+  `INK_MOE_FP16=1` 16-bit experts only.
 - **What the 8-bit default affects:** the attention cache that a prompt leaves behind is
-  slightly different from the exact one, and everything generated afterwards reads it.
-  Generation itself uses the weights it always did. The table is the mean KL divergence of the
-  next-token distribution from a 16-bit reference (v0.3.0 with `--low-mem --precise`, Q4_K_XL) over 128
-  teacher-forced steps, and in brackets the steps in which the most likely token changed:
+  slightly different from the exact one, and everything generated afterwards reads it. The table is the mean
+  KL divergence of the next-token distribution from a 16-bit reference (v0.4.0 with
+  `--low-mem --precise`, Q4_K_XL) over 128 teacher-forced steps, and in brackets the steps in which the
+  most likely token changed:
 
   | | after 2.4K tokens | after 17.6K tokens |
   |---|---|---|
-  | `--no-kv8` | 0.0063 (3) | 0.0115 (4) |
-  | `--low-mem --no-kv8` | 0.0063 (3) | 0.0114 (4) |
-  | `--low-mem --precise` | 0.0035 (2) | 0.0057 (3) |
-  | `--low-mem` (the default has the same accuracy) | 0.0067 (3) | 0.0106 (4) |
-  | `--low-mem --gen4 --no-kv8` | 0.0148 (6) | 0.0182 (6) |
-  | v0.3.0 default | 0.0058 (3) | 0.0088 (4) |
+  | default | 0.0077 (1) | 0.0178 (6) |
+  | `--low-mem` | 0.0077 (1) | 0.0147 (8) |
+  | `--precise` | 0.0039 (1) | 0.0098 (7) |
+  | `--fast` | 0.0148 (4) | 0.0404 (12) |
+  | v0.4.0 default | 0.0071 (0) | 0.0149 (7) |
 
-  The 16-bit row is not zero because the attention kernel changed: tiny differences flip expert
-  choices at near-ties, which costs about this much in this model. Its distance from llama.cpp is the
-  same as v0.3.0's (see Validation).
+  The `--precise` row is not zero because the expert kernel changed: tiny differences flip expert
+  choices at near-ties, which costs about this much in this model.
 - **macOS 27 is required in every mode:** all kernels are compiled as Metal 4.1. v0.2.0 is the
   last version that runs on macOS 26.
-- No mode is bit-identical to v0.3.0.
+- No mode is bit-identical to v0.4.0.
 
 ### `--draft-model ../Inkling-2-Mini-dspark-Q8_0.gguf`
 
@@ -173,7 +161,8 @@ from run to run. Printing a whole 2.4K-token file back ran at 124 tok/s (v0.3.0:
 - The draft model's output matrices are held in 4 bits, which only affects which tokens are
   guessed (`INK_DS_Q8=1` selects 8 bits). Drafting stops early on the GPU once the joint confidence is
   too low.
-- Costs: about 2 GB more memory at 116K tokens, prompt processing about 1% slower.
+- When drafts keep being rejected, the draft model is skipped for the next 4 to 8 tokens.
+- Costs: 3–4 GB more memory at 100K tokens, prompt processing about 1% slower.
 - With the 8-bit attention cache, the multi-token pass and the draft model's full-attention block then read
   8-bit copies too.
 - Logits from a multi-token pass differ from the single-token path at noise level (mean KL
@@ -212,13 +201,23 @@ steps was 6e-4 at 17.6K tokens, with one top-token change, and 1.3e-3 at 100K to
 is well below the error of 8-bit prompt processing. It adds half again
 to the cache memory, about 2 GB at 100K tokens.
 
-### `--gen4`
+### `--fast`
 
-Generation reads the attention projections as 4-bit copies (a scale and an offset per 32 weights);
-the output head stays at 8 bits and prompt processing is unchanged. Generation rises from 94 to 102
-tok/s at 2.4K tokens and from 76 to 80 at 40K. Against the 8-bit copies the mean KL at 17.6K tokens
-was 0.013, with the most likely token changed in 9 of 128 steps: about as large an error as that of
-8-bit prompt processing, on top of it. Off by default. `--precise` overrides it.
+Generation reads the attention projections and the output head as 4-bit copies (a scale and an offset
+per 32 weights). The experts and prompt processing are unchanged, except that the last few tokens of a prompt can go
+through the generation kernels.
+
+| | 2.4K tokens | 40K tokens | 100K tokens |
+|---|---|---|---|
+| Default, no draft model | 92–95 tok/s | 81–83 tok/s | 63–70 tok/s |
+| `--fast`, no draft model | 103–107 tok/s | 91–92 tok/s | 75–78 tok/s |
+| Default, draft model | 98–134 tok/s | 106–127 tok/s | 88–122 tok/s |
+| `--fast`, draft model | 106–125 tok/s | 95–124 tok/s | 94–117 tok/s |
+
+- Without a draft model it is 10–15% faster. With one there is no clear gain: the multi-token passes
+  depend less on how many weight bytes are read, and different text means different drafts.
+- Its error is about twice the default's (table [above](#the-three-ways-to-process-a-prompt)).
+- It replaces v0.4.0's `--gen4`, which kept the output head at 8 bits.
 
 ### `--precise`
 
@@ -226,9 +225,9 @@ By default generation reads the attention weights and the output head (and, with
 last four expert layers, which that file stores as 16-bit) as 8-bit copies. Rows that are Q8_0
 in the file are used as they are; the others are rounded to 8 bits, the error level of a Q8_0
 GGUF and measured smaller than the difference between llama.cpp's own Metal and CPU backends.
-`--precise` turns the copies off and reads those weights at 16 bits: generation drops to 70–75
-tok/s at short context with every file tested (61 tok/s after a 40K prompt with Q8_K_XL), and
-memory rises to 60–67 GB. Where the file's rows are Q8_0 already, that buys no accuracy.
+`--precise` turns the copies off: generation drops to 71–74 tok/s at short context and 59–62 after a
+40K-token prompt. Where the file's rows are Q8_0 already, that buys no accuracy. Memory is about that of
+`--low-mem`, because no 8-bit expert copies are made.
 
 ## Limitations in detail
 
@@ -239,7 +238,7 @@ memory rises to 60–67 GB. Where the file's rows are Q8_0 already, that buys no
 - Default prompt processing uses 8-bit copies of the weights and is not exact
   ([details](#the-three-ways-to-process-a-prompt)), and default generation uses 8-bit copies
   of the tensors a file stores as 16-bit; `--precise` turns both off. The 8-bit attention cache
-  (`--no-kv8` turns it off) and `--gen4` are approximations. Drafted generation matches non-drafted generation only to rounding noise,
+  (`--no-kv8` turns it off) and `--fast` are approximations. Drafted generation matches non-drafted generation only to rounding noise,
   though its sampling distribution is the same.
 - The older `dspark-Inkling-2-Mini-BF16.gguf` draft model layout is rejected.
 - A conversation is set aside only if it fits: 12 GB on Macs with 96 GB of memory or more (128 GB with
@@ -259,17 +258,20 @@ rest.
 - **Prompt processing** is compute-bound, so it runs on the Metal Performance Primitives matrix
   multiply: dense multiplies for the attention projections, per-expert multiplies over tokens
   sorted by expert, and attention itself as multiplies of queries by keys and of weights by
-  values. The weights come in one of three forms:
-  - *8 bits (default).* At load the attention projections and every expert get a copy whose rows
+  values. The weights come in one of two forms:
+  - *8 bits (default and `--low-mem`).* The rows of a matrix
     are rotated by a Hadamard transform, which spreads large weights over their neighbours, and
     rounded to 8-bit integers with a scale per row. The inputs of a batch are rotated and
     rounded the same way with a scale per token, and the product is the int8 × int8 → int32
     multiply that Metal 4.1 added. Routing, norms, the activation function and attention stay
-    in floating point.
-  - *16 bits, kept (`--precise`).* FP16 copies of all experts (49 GB).
-  - *Per layer (`--low-mem`).* The 8-bit copies of the experts a batch selected are made from the
-    packed weights right before the layer runs, in a 1 GB scratch buffer (16 bits and 2 GB with
-    `--precise`).
+    in floating point. The attention projections are converted at load, and so are the experts of the 12 blocks that run
+    three times. The other experts (all of them with `--low-mem`) are converted from the packed
+    weights in a 1 GB scratch buffer while the attention of the same block runs.
+  - *16 bits (`--precise`, and short batches).* Each tile of the expert multiply unpacks the rows it
+    needs to 16-bit floats in threadgroup memory. This needs no copies.
+  - The 8-bit expert multiply is compiled with strict floating point. Otherwise the compiler may order its
+    scale products differently from one element to the next, and because the order of tokens
+    within an expert varies, the same prompt gave different logits from run to run (v0.4.0 did this as well).
 - **Scheduling of prompts and multi-token passes.** Tokens are sorted by expert on the GPU, which also
   writes the dispatch sizes, so a batch runs without a round trip to the CPU. Kernels that do not
   depend on each other overlap, with explicit barriers between those that do; `INK_SERIAL=1` turns
@@ -313,7 +315,7 @@ rest.
 |---|---|
 | `src/engine.mm` | The engine: loading, prompt processing, generation, drafting, prompt cache |
 | `src/kernels.metal` | Kernels for prompt processing and single-token generation |
-| `src/kernels_quant.metal` | In-place readers for the low-bit GGUF formats, low-memory expansion, the 8-bit cache, the multi-token pass |
+| `src/kernels_quant.metal` | In-place readers for the low-bit GGUF formats, 8-bit expansion and 16-bit multiply of the experts, the 8-bit cache, the multi-token pass |
 | `src/kernels_dspark.metal` | Kernels of the DSpark draft model |
 | `src/quant_tables.*`, `tools/gen_quant_tables.py` | Codebooks of the GGUF IQ formats, generated from ggml's format header (the one place data from ggml is used) |
 | `src/vision.*`, `src/kernels_vision.metal` | Image decoding (ImageIO), resizing, and the image encoder |
@@ -347,24 +349,24 @@ for the image encoder.
 
   | | after the prompt | after 16 greedy tokens |
   |---|---|---|
-  | `--low-mem` (8-bit) | 2.7% / 5.3% RMS | 4.1% / 3.0% |
-  | `--low-mem --precise` | 4.5% / 2.0% | 3.2% / 2.4% |
+  | v0.4.0, `--low-mem` (8-bit) | 2.7% / 5.3% RMS | 4.1% / 3.0% |
+  | v0.4.0, `--low-mem --precise` | 4.5% / 2.0% | 3.2% / 2.4% |
   | v0.3.0, 8-bit | 6.3% / 2.6% | 3.8% / 2.8% |
   | v0.3.0, 16-bit | 4.9% / 1.9% | 2.0% / 3.2% |
 
-  At 17.6K tokens (Metal reference): 6.6% at 8 bits and 2.2% at 16 bits (v0.3.0: 2.8% and 3.2%). The
+  At 17.6K tokens (v0.4.0, Metal reference): 6.6% at 8 bits and 2.2% at 16 bits (v0.3.0: 2.8% and 3.2%). The
   greedy continuations (16 and 8 tokens) were the reference's in every case.
 - **Overlapping kernels:** logits of 64 generated steps after a 2.4K-token prompt are bit-identical with
-  `INK_SERIAL=1 INK_COMMIT=0`.
-- **Drafting:** against single-token generation, mean KL 4e-5 and 2e-4 over 128 teacher-forced steps
-  after 2.4K and 17.6K tokens (Q4_K_XL).
+  `INK_SERIAL=1 INK_COMMIT=0` (default, `--fast` and `--low-mem`).
+- **Drafting:** against single-token generation, mean KL 7e-5 and 1e-4 over 128 teacher-forced steps
+  after 2.4K and 17.6K tokens (Q4_K_XL); 1.1e-3 and 8e-5 with `--fast`.
 - **Image encoder:** output embeddings compared with llama.cpp's (`libmtmd`) for five image sizes
   from 117 to 4,015 tokens, including the scaled-down case, and for the BF16, Q8_0 and
   Uncensored F16 encoder files: 0.4–0.8% RMS difference. A 232-token image prompt gives the same
   48-token greedy continuation as llama.cpp on Q4_K_M, with logits 0.5–1% RMS apart.
-- **Prompt cache:** bit-identical to fresh evaluation for a repeated prompt, an extended prompt,
-  an edited tail and a deep edit, in the default, `--low-mem` and `--precise`
-  modes and with drafting, `--kv8` and `--gen4`. A conversation that was set aside and restored gives
+- **Prompt cache:** a repeated prompt, an edited tail and a deep edit are bit-identical to a fresh evaluation in the
+  default, `--low-mem`, `--precise` and `--fast` modes, and an extended prompt in `--precise`; in the other modes a
+  short extension uses 16-bit experts where a fresh evaluation uses 8-bit ones. A conversation that was set aside and restored gives
   the logits and greedy tokens of a fresh one. Prompt tails of 8 tokens or fewer go through the
   generation kernels and differ from a fresh evaluation by 2–4% RMS.
 - **Tokenizer:** identical ids to `llama-tokenize` on 3.8M tokens. **Chat template:** identical
