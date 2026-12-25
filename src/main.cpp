@@ -56,7 +56,8 @@ void usage(const char * prog, const std::string & default_model) {
            "                   10-15%% faster without a draft model, no clear gain with one, less exact\n"
            "                   (--fast and --precise exclude each other, the last one wins)\n"
            "  --low-mem        make the 8-bit expert copies for prompts while a prompt runs instead of keeping\n"
-           "                   them: 12 GB less memory (15-23 GB), prompts 14-21%% slower; generation is unchanged\n"
+           "                   them: 12 GB less memory (15-23 GB), prompts 5-20%% slower (short ones most);\n"
+           "                   generation is unchanged\n"
            "  --no-kv8         generate from the 16-bit attention cache instead of an 8-bit copy of it: slower\n"
            "                   at long context (tens of thousands of tokens), slightly more accurate\n"
            "  --kv8            use the 8-bit copy: the default, except with --precise\n"
@@ -218,7 +219,7 @@ int main(int argc, char ** argv) {
             const double gb = (double) mem / (1ull << 30);
             if (!eopt.low_mem && !eopt.precise && gb < 48)
                 fprintf(stderr, "warning: this Mac has %.0f GB of memory; without --low-mem the server needs 27-34 GB.\n"
-                                "         Consider --low-mem (15-23 GB, prompts 14-21%% slower).\n", gb);
+                                "         Consider --low-mem (15-23 GB, prompts 5-20%% slower).\n", gb);
             else if (gb < 28)
                 fprintf(stderr, "warning: this Mac has %.0f GB of memory; the server needs 14-25 GB depending on the model file.\n", gb);
         }

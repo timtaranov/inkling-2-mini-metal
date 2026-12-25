@@ -7,13 +7,14 @@ machine, an M5 Max with 128 GB.
 ## Measurements
 
 All figures were measured on this machine. They vary by 10–20% with how warm the machine is:
-the GPU slows under sustained load.
+the GPU slows under sustained load. Prompts of 40K tokens vary most, by up to 34% between runs of the same build.
 
 **Method.** Measured on 2026-12-25: a chat prompt of source code (llama.cpp's own, at
 `f863e4313`) with one of two requests, then 160 greedy tokens, one server after the other with
-pauses. Prompt speeds are those of the first request, whose prompt is evaluated whole, without a draft
-model; at 40K and 100K the second one reuses the first one's cache. The 2.4K-token requests were run
-twice, the longer ones once. The llama.cpp figures (build `f863e4313`,
+pauses. The 2.4K-token requests were run twice, the longer ones once. Prompt speeds at 2.4K and 40K tokens were
+measured separately: medians over four server sessions per file (two for `--low-mem` and
+`--precise`), in alternating order, each with eight different prompts of 2.4K tokens, four of 12K and two of 40K,
+without a draft model. At 100K they are single runs. The llama.cpp figures (build `f863e4313`,
 `llama-server`, all layers on the GPU) are from 2026-12-20 for Q8_K_XL and Q4_K_XL, and from
 2026-12-23 for Q2_K_XL and for its draft-model runs (`--spec-type draft-dspark` with the same draft
 file). llama.cpp loads Q8_K_XL through the converted copy described under Validation. The tables are
@@ -21,22 +22,34 @@ in the [README](../README.md#speed). The generation tables with the draft model 
 were measured earlier the same day, before the last changes to prompt processing, which do not touch
 generation.
 
-**Against v0.4.0**, both run on 2026-12-25 with Q4_K_XL:
+**Against v0.4.0**, both run on 2026-12-25 with Q4_K_XL; prompt speeds are medians, with the range in brackets:
 
 | | v0.4.0 | now |
 |---|---|---|
-| Prompt, 2.4K tokens | 4,630–5,340 tok/s | 4,590–4,700 tok/s |
-| Prompt, 40K tokens | 4,250–4,380 tok/s | 4,490–4,680 tok/s |
+| Prompt, 2.4K tokens, first after a start | 5,310 (5,200–5,410) tok/s | 4,840 (4,830–4,850) tok/s |
+| Prompt, 2.4K tokens, later ones | 4,820 (4,510–5,030) tok/s | 4,720 (4,420–4,930) tok/s |
+| Prompt, 12K tokens | 5,310 (4,560–5,510) tok/s | 5,280 (4,380–5,560) tok/s |
+| Prompt, 40K tokens | 3,940 (3,650–4,540) tok/s | 3,910 (3,480–4,660) tok/s |
 | Generation, 2.4K / 40K tokens | 93–94 / 82 tok/s | 92–94 / 82 tok/s |
 | Generation with the draft model, 2.4K / 40K | 109–118 / 107–123 tok/s | 104–140 / 112–127 tok/s |
 | Memory after 2.4K tokens | 48 GB | 34 GB |
 
-Prompts are up to about 10% slower at 2.4K tokens and about 7% faster at 40K, with 14 GB less memory: the expert
-layers that run once per token no longer have kept 8-bit copies. The day matters as much: v0.4.0 had
-measured 5,360 tok/s at 2.4K tokens and 4,570 at 40K on 2026-12-23.
+Prompt speed is the same within the variation between runs, except that the first short prompt after a start is
+about 9% slower. The gain is memory: 14 GB less, because the expert layers that run once per token no longer
+have kept 8-bit copies.
 
-**Other modes** (Q4_K_XL, 2.4K / 40K tokens): `--low-mem` prompts run at 3,790 / 4,050 tok/s with
-unchanged generation; `--precise` prompts at 3,580 / 3,320 tok/s and generation at 74 / 62 tok/s.
+**By mode and file**, medians in tok/s:
+
+| | 2.4K tokens | 12K tokens | 40K tokens |
+|---|---|---|---|
+| UD-Q8_K_XL | 4,770 | 5,500 | 4,380 |
+| UD-Q4_K_XL | 4,730 | 5,280 | 3,910 |
+| UD-Q2_K_XL | 4,780 | 5,500 | 4,230 |
+| UD-Q4_K_XL, `--low-mem` | 3,810 | 4,720 | 3,720 |
+| UD-Q4_K_XL, `--precise` | 3,550 | 3,850 | 2,940 |
+
+The differences between the files are not significant. `--low-mem` does not change generation;
+`--precise` generates at 74 / 62 tok/s after 2.4K / 40K tokens.
 
 A follow-up turn that adds 70 tokens to a cached 41K-token conversation takes 0.17 s before the
 first token, in every mode; 400 tokens at 102K take 0.34 s. Sending the same prompt again takes a few
@@ -106,9 +119,9 @@ turns do not pay for it again.
 
 | | Experts in prompts | Prompt speed, 2.4K / 40K tokens (Q4_K_XL) | Output |
 |---|---|---|---|
-| default | 8-bit copies, kept for the 12 blocks that run three times, made in a 1 GB scratch buffer for the other 12 | 4,690 / 4,680 tok/s | approximate, see below |
-| `--low-mem` | 8-bit copies, made in the scratch buffer for every block | 3,790 / 4,050 tok/s | as the default |
-| `--precise` | the packed weights, unpacked to 16 bits inside the multiply | 3,580 / 3,320 tok/s | 16-bit arithmetic |
+| default | 8-bit copies, kept for the 12 blocks that run three times, made in a 1 GB scratch buffer for the other 12 | 4,730 / 3,910 tok/s | approximate, see below |
+| `--low-mem` | 8-bit copies, made in the scratch buffer for every block | 3,810 / 3,720 tok/s | as the default |
+| `--precise` | the packed weights, unpacked to 16 bits inside the multiply | 3,550 / 2,940 tok/s | 16-bit arithmetic |
 
 - **The attention projections** are kept as 8-bit copies in the first two modes and as 16-bit ones with `--precise`.
 - **Short batches use 16-bit experts in every mode:** below 768 tokens for blocks with kept copies and
