@@ -4,11 +4,11 @@ A single-model inference server for [Inkling 2 Mini](https://huggingface.co/unsl
 on Apple silicon, with an OpenAI-compatible API. It is written from scratch for this one model
 and for Metal: it does not link llama.cpp or ggml.
 
-On the machine it was built on (M5 Max, 128 GB) it processes prompts at 3,030–4,400 tokens per
-second and generates at 63–95 tokens per second, or 88–134 with the model's draft model, depending
+On the machine it was built on (M5 Max, 128 GB) it processes prompts at 3,380–4,760 tokens per
+second and generates at 69–95 tokens per second, or 88–134 with the model's draft model, depending
 on context length. On the same weights llama.cpp does 236–790 and 21–51.
 
-![Speed on an M5 Max by model file, with llama.cpp below. UD-Q8_K_XL: prompt processing 3,280–4,390 tok/s (236–780), generation 70–121 (21–65). UD-Q4_K_XL: 3,030–4,400 (238–790), 63–134 (23–76). UD-Q2_K_XL: 3,170–4,240 (238–720), 67–123 (24–79). The upper generation values are with the draft model.](docs/speed.png)
+![Speed on an M5 Max by model file, with llama.cpp below. UD-Q8_K_XL: prompt processing 3,380–4,760 tok/s (236–780), generation 70–121 (21–65). UD-Q4_K_XL: 3,410–4,690 (238–790), 69–134 (23–76). UD-Q2_K_XL: 3,400–4,730 (238–720), 71–123 (24–79). The upper generation values are with the draft model.](docs/speed.png)
 
 *Lowest to highest figure over 2.4K–100K tokens of context. For generation, the low end is without a
 draft model and the high end with one, for both; llama.cpp with a draft model was measured up to 40K.
@@ -23,7 +23,7 @@ The full tables are under [Speed](#speed).*
 - An Apple silicon Mac with macOS 27 or later: the kernels are built for Metal 4.1, which older
   systems do not have.
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
-- Memory: 27–35 GB depending on the model file (15–23 GB with `--low-mem`), plus the context cache
+- Memory: 27–34 GB depending on the model file (15–23 GB with `--low-mem`), plus the context cache
   ([by file](docs/design.md#model-files-and-memory)).
 - A GGUF file of Inkling 2 Mini.
 
@@ -86,10 +86,10 @@ IQ4_XS, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S. A file that uses any other forma
 | `--draft N` | 7 with a draft model, else 0 | Max tokens drafted per pass (0–7) |
 | `--no-kv8` | | Generate from the 16-bit attention cache instead of an 8-bit copy: slower at long context, slightly more accurate |
 | `--fast` | off | Generate from 4-bit copies of the attention projections and the output head: 10–15% faster without a draft model, no clear gain with one, and [less exact](docs/design.md#--fast). Prompt processing is unchanged. Turns `--precise` off |
-| `--low-mem` | off | 12 GB less memory (15–23 GB in all): the 8-bit expert copies for prompts are made while a prompt runs instead of being kept. Prompts are 8–17% slower; generation is unchanged |
+| `--low-mem` | off | 12 GB less memory (15–23 GB in all): the 8-bit expert copies for prompts are made while a prompt runs instead of being kept. Prompts are 14–21% slower; generation is unchanged |
 | `--mmproj PATH` | none | Image encoder of the model: accept images in chat requests |
 | `--image-max-tokens N` | 1024 | Scale larger images down to N tokens (1–4096); more tokens keep more detail |
-| `--precise` | off | 16-bit arithmetic for prompts and the file's own weights for generation, instead of 8-bit copies: prompts and generation 20–30% slower, 15–25 GB of memory. Implies `--no-kv8`, turns `--fast` off |
+| `--precise` | off | 16-bit arithmetic for prompts and the file's own weights for generation, instead of 8-bit copies: prompts and generation 20–30% slower, 14–25 GB of memory. Implies `--no-kv8`, turns `--fast` off |
 | `--ctx N` | 262144 | Context limit in tokens |
 | `--batch N` | 4096 | Prompt-processing batch size |
 | `--host`, `--port` | 127.0.0.1, 8080 | Listen address |
@@ -118,17 +118,17 @@ Prompt processing, by prompt length in tokens:
 
 | File | 2.4K context | llama.cpp | 40K context | llama.cpp | 100K context | llama.cpp |
 |---|---|---|---|---|---|---|
-| `UD-Q8_K_XL` | **4,390 tok/s** | 760–780 tok/s | **4,360 tok/s** | 372 tok/s | **3,280 tok/s** | 236 tok/s |
-| `UD-Q4_K_XL` | **4,400 tok/s** | 740–790 tok/s | **4,220 tok/s** | 375 tok/s | **3,030 tok/s** | 238 tok/s |
-| `UD-Q2_K_XL` | **4,240 tok/s** | 610–720 tok/s | **4,240 tok/s** | 388 tok/s | **3,170 tok/s** | 238 tok/s |
+| `UD-Q8_K_XL` | **4,760 tok/s** | 760–780 tok/s | **4,520 tok/s** | 372 tok/s | **3,380 tok/s** | 236 tok/s |
+| `UD-Q4_K_XL` | **4,690 tok/s** | 740–790 tok/s | **4,680 tok/s** | 375 tok/s | **3,410 tok/s** | 238 tok/s |
+| `UD-Q2_K_XL` | **4,730 tok/s** | 610–720 tok/s | **4,530 tok/s** | 388 tok/s | **3,400 tok/s** | 238 tok/s |
 
 Generation after that prompt, without a draft model (range over two requests):
 
 | File | 2.4K context | llama.cpp | 40K context | llama.cpp | 100K context | llama.cpp |
 |---|---|---|---|---|---|---|
-| `UD-Q8_K_XL` | **94 tok/s** | 40–41 tok/s | **82 tok/s** | 30–32 tok/s | **70 tok/s** | 21–23 tok/s |
-| `UD-Q4_K_XL` | **93–94 tok/s** | 46–48 tok/s | **82 tok/s** | 33–36 tok/s | **63–68 tok/s** | 23–25 tok/s |
-| `UD-Q2_K_XL` | **92–95 tok/s** | 49–51 tok/s | **81–83 tok/s** | 34–37 tok/s | **67–69 tok/s** | 24–25 tok/s |
+| `UD-Q8_K_XL` | **94–95 tok/s** | 40–41 tok/s | **83 tok/s** | 30–32 tok/s | **70 tok/s** | 21–23 tok/s |
+| `UD-Q4_K_XL` | **92–94 tok/s** | 46–48 tok/s | **82 tok/s** | 33–36 tok/s | **69–70 tok/s** | 23–25 tok/s |
+| `UD-Q2_K_XL` | **95 tok/s** | 49–51 tok/s | **83 tok/s** | 34–37 tok/s | **71 tok/s** | 24–25 tok/s |
 
 The same with the DSpark draft model on both sides (llama.cpp was not measured at 100K):
 
@@ -146,8 +146,8 @@ With `--fast`, generation on the same requests (prompts run at the speeds above)
 | `UD-Q4_K_XL` | **103–106 tok/s** | 110–114 tok/s | **91–92 tok/s** | 95–120 tok/s | **75–77 tok/s** | 94–113 tok/s |
 | `UD-Q2_K_XL` | **105–107 tok/s** | 106–125 tok/s | **91–92 tok/s** | 100–120 tok/s | **78 tok/s** | 96–116 tok/s |
 
-- **Prompt processing is about 6x llama.cpp on short prompts and 11–14x on long ones.** It uses
-  8-bit copies of the weights, which is not exact; `--precise` selects 16 bits at 3,110–3,480 tok/s
+- **Prompt processing is about 6x llama.cpp on short prompts and 12–14x on long ones.** It uses
+  8-bit copies of the weights, which is not exact; `--precise` selects 16 bits at 3,320–3,580 tok/s
   ([details](docs/design.md#the-three-ways-to-process-a-prompt)).
 - **Generation is 1.9–3.2x llama.cpp without a draft model and 1.3–2.3x with one.** The model file
   makes almost no difference to speed here.
@@ -158,7 +158,7 @@ With `--fast`, generation on the same requests (prompts run at the speeds above)
   tokens it changed the most likely next token in 3 of 128 steps. `--no-kv8` turns it off, which makes
   generation about 20% slower at that length ([details](docs/design.md#--kv8-and---no-kv8)).
 - **Follow-up turns:** adding 70 tokens to a cached 41K-token conversation takes 0.17 s
-  before the first token, 400 tokens at 102K take 0.35 s. A long conversation also
+  before the first token, 400 tokens at 102K take 0.34 s. A long conversation also
   survives an unrelated request in between, such as a client asking for a title: up to about 128K
   tokens on a 128 GB Mac, less on smaller ones and with `--low-mem`.
 

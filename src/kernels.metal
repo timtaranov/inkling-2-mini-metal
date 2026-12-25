@@ -863,6 +863,8 @@ struct ConvArgs { uint N; uint C; uint goff; uint mode; float invs; uint ldx; ui
 
 kernel void k_conv_residual(constant ConvArgs & a, device const float * X, device const float * convw, device const float * state,
                             device float * cur, uint2 gid [[thread_position_in_grid]]) {
+    // strict floating point: the unrolled steps must all round alike, or a token's result depends on its place in the batch
+    #pragma METAL fp math_mode(safe)
     const uint c = gid.x * 4, n0 = gid.y * 8;
     if (n0 >= a.N || c >= a.C) return;
     // Transpose 4x4 conv weights for channels c..c+3 into lag-indexed float4s (wc[j] = weight for lag j)
@@ -938,6 +940,9 @@ static inline void run_attn_mpp(constant AttnArgs & a, device const half * QG, d
                                 uint3 tg, ushort tiisg, ushort sgitg,
                                 threadgroup half * sp, threadgroup half4 * sR, threadgroup half4 * sRel,
                                 threadgroup float * sr, threadgroup int * sf) {
+    // Which of the three softmax branches below handles a chunk depends on where the batch starts, so they have to round
+    // alike: same positions per thread, same order of operations, strict floating point (see --cachetest).
+    #pragma METAL fp math_mode(safe)
     constexpr int ANQ_T = AQ_T / ANSG;
     const uint h = tg.x, q0 = tg.y * AQ_T, hk = h / GQA;
     const ushort tiitg = sgitg * SW + tiisg;
@@ -1067,27 +1072,18 @@ static inline void run_attn_mpp(constant AttnArgs & a, device const half * QG, d
                     r0 = float4(sR[j * 4 + 0]); r1 = float4(sR[j * 4 + 1]);
                     r2 = float4(sR[j * 4 + 2]); r3 = float4(sR[j * 4 + 3]);
                 }
-                float s[AC / SW];
-                bool ok[AC / SW];
-                float m = M[jj];
-                for (uint ii = 0; ii < AC / SW; ++ii) {
-                    const uint c = ii * SW + tiisg;
-                    const uint kp = kb + c;
-                    ok[ii] = kp <= p && kp >= lo;
-                    s[ii] = -FLT_MAX / 2;
-                    if (ok[ii]) {
-                        float v = float(sp[j * AC + c]);
-                        if (anyRel) {
-                            const uint d = p - kp;
-                            if (d < a.extent) {
-                                threadgroup const half4 * rb = sRel + (d - dBase) * 4u;
-                                v += dot(r0, float4(rb[0])) + dot(r1, float4(rb[1])) + dot(r2, float4(rb[2])) + dot(r3, float4(rb[3]));
-                            }
-                        }
-                        s[ii] = v;
-                        m = max(m, v);
+                float4 s = float4(((threadgroup const half4 *)(sp + j * AC))[tiisg]);
+                bool4 ok;
+                for (uint k = 0; k < 4; ++k) {
+                    const uint kp = kb + tiisg * 4u + k;
+                    ok[k] = kp <= p && kp >= lo;
+                    if (ok[k] && anyRel && p - kp < a.extent) {
+                        threadgroup const half4 * rb = sRel + (p - kp - dBase) * 4u;
+                        s[k] += dot(r0, float4(rb[0])) + dot(r1, float4(rb[1])) + dot(r2, float4(rb[2])) + dot(r3, float4(rb[3]));
                     }
                 }
+                s = select(float4(-FLT_MAX / 2), s, ok);
+                float m = max(M[jj], max(max(s.x, s.y), max(s.z, s.w)));
                 m = simd_max(m);
                 float ms = 1.0f;
                 if (m > M[jj] + 8.0f) {
@@ -1095,14 +1091,11 @@ static inline void run_attn_mpp(constant AttnArgs & a, device const half * QG, d
                     M[jj] = m;
                     if (tiisg == 0) sf[0] = it;
                 }
-                float sum = 0;
                 const float mj = M[jj];
-                for (uint ii = 0; ii < AC / SW; ++ii) {
-                    const half pr = ok[ii] ? half(fast::exp2((s[ii] - mj) * LOG2E)) : half(0);
-                    sp[j * AC + ii * SW + tiisg] = pr;
-                    sum += float(pr);
-                }
-                S[jj] = S[jj] * ms + simd_sum(sum);
+                const half4 pr = select(half4(0), half4(fast::exp2((s - mj) * LOG2E)), ok);
+                ((threadgroup half4 *)(sp + j * AC))[tiisg] = pr;
+                const float4 pf = float4(pr);
+                S[jj] = S[jj] * ms + simd_sum((pf.x + pf.y) + (pf.z + pf.w));
                 msLoc[jj] = ms;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);

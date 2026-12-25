@@ -50,13 +50,13 @@ void usage(const char * prog, const std::string & default_model) {
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
            "  --precise        16-bit arithmetic for prompts and the file's own weights for generation, instead of\n"
-           "                   8-bit copies: both 20-30%% slower, 15-25 GB of memory.  Implies --no-kv8 unless\n"
+           "                   8-bit copies: both 20-30%% slower, 14-25 GB of memory.  Implies --no-kv8 unless\n"
            "                   --kv8 is given\n"
            "  --fast           generate from 4-bit copies of the attention projections and the output head:\n"
            "                   10-15%% faster without a draft model, no clear gain with one, less exact\n"
            "                   (--fast and --precise exclude each other, the last one wins)\n"
            "  --low-mem        make the 8-bit expert copies for prompts while a prompt runs instead of keeping\n"
-           "                   them: 12 GB less memory (15-23 GB), prompts 8-17%% slower; generation is unchanged\n"
+           "                   them: 12 GB less memory (15-23 GB), prompts 14-21%% slower; generation is unchanged\n"
            "  --no-kv8         generate from the 16-bit attention cache instead of an 8-bit copy of it: slower\n"
            "                   at long context (tens of thousands of tokens), slightly more accurate\n"
            "  --kv8            use the 8-bit copy: the default, except with --precise\n"
@@ -217,10 +217,10 @@ int main(int argc, char ** argv) {
         if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) {
             const double gb = (double) mem / (1ull << 30);
             if (!eopt.low_mem && !eopt.precise && gb < 48)
-                fprintf(stderr, "warning: this Mac has %.0f GB of memory; without --low-mem the server needs 27-35 GB.\n"
-                                "         Consider --low-mem (15-23 GB, prompts 8-17%% slower).\n", gb);
+                fprintf(stderr, "warning: this Mac has %.0f GB of memory; without --low-mem the server needs 27-34 GB.\n"
+                                "         Consider --low-mem (15-23 GB, prompts 14-21%% slower).\n", gb);
             else if (gb < 28)
-                fprintf(stderr, "warning: this Mac has %.0f GB of memory; the server needs 15-25 GB depending on the model file.\n", gb);
+                fprintf(stderr, "warning: this Mac has %.0f GB of memory; the server needs 14-25 GB depending on the model file.\n", gb);
         }
     }
 
