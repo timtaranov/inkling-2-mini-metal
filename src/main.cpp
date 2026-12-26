@@ -49,13 +49,15 @@ void usage(const char * prog, const std::string & default_model) {
            "  --port N         port to listen on, 0 = any free port (default: 8080)\n"
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
-           "  --precise        use the original 16-bit weights everywhere instead of 8-bit copies: about 25%%\n"
-           "                   slower generation, prompts about 30%% slower, 60-67 GB of memory unless\n"
-           "                   combined with --low-mem\n"
-           "  --gen4           generation reads 4-bit copies of the attention projections instead of 8-bit:\n"
-           "                   6-8%% faster, clearly less accurate (ignored with --precise)\n"
-           "  --low-mem        make the 8-bit expert copies for prompts layer by layer instead of keeping\n"
-           "                   them all: 16-23 GB, prompts about 40%% slower; with --precise, 16-bit copies\n"
+           "  --precise        16-bit arithmetic for prompts and the file's own weights for generation, instead of\n"
+           "                   8-bit copies: both 20-30%% slower, 14-25 GB of memory.  Implies --no-kv8 unless\n"
+           "                   --kv8 is given\n"
+           "  --fast           generate from 4-bit copies of the attention projections and the output head:\n"
+           "                   10-15%% faster without a draft model, no clear gain with one, less exact\n"
+           "                   (--fast and --precise exclude each other, the last one wins)\n"
+           "  --low-mem        make the 8-bit expert copies for prompts while a prompt runs instead of keeping\n"
+           "                   them: 12 GB less memory (15-23 GB), prompts 5-20%% slower (short ones most);\n"
+           "                   generation is unchanged\n"
            "  --no-kv8         generate from the 16-bit attention cache instead of an 8-bit copy of it: slower\n"
            "                   at long context (tens of thousands of tokens), slightly more accurate\n"
            "  --kv8            use the 8-bit copy: the default, except with --precise\n"
@@ -158,9 +160,11 @@ int main(int argc, char ** argv) {
             int_value(vopt.max_tokens, 1);
             if (vopt.max_tokens > 4096) vopt.max_tokens = 4096;
         } else if (arg == "--precise") {
-            eopt.q8 = false;
-        } else if (arg == "--gen4") {
-            eopt.gen4 = true;
+            eopt.precise = true;
+            eopt.fast = false;
+        } else if (arg == "--fast") {
+            eopt.fast = true;
+            eopt.precise = false;
         } else if (arg == "--alias") {
             sopt.alias = value();
         } else if (arg == "--api-key") {
@@ -177,7 +181,7 @@ int main(int argc, char ** argv) {
     }
 
     if (!eopt.draft_model.empty() && !draft_given) eopt.draft = 7;
-    if (!eopt.q8 && !kv8_given) eopt.kv8 = false;
+    if (eopt.precise && !kv8_given) eopt.kv8 = false;
 
     // no --model: the environment, then the default file in the usual places
     if (model.empty()) {
@@ -207,18 +211,17 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "error: cannot read draft model file %s\n", eopt.draft_model.c_str());
         return 1;
     }
-    // memory: the full-speed mode keeps 16-bit copies of all expert weights
+    // memory check
     {
         uint64_t mem = 0;
         size_t len = sizeof(mem);
         if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) {
             const double gb = (double) mem / (1ull << 30);
-            const bool keep16 = !eopt.low_mem && !eopt.q8;     // --precise keeps 16-bit copies of the experts
-            if (!eopt.low_mem && gb < (keep16 ? 80 : 60))
-                fprintf(stderr, "warning: this Mac has %.0f GB of memory; without --low-mem the server needs %s GB.\n"
-                                "         Consider --low-mem (16-23 GB, prompts about 40%% slower).\n", gb, keep16 ? "60-67" : "39-47");
-            else if (eopt.low_mem && gb < 30)
-                fprintf(stderr, "warning: this Mac has %.0f GB of memory; --low-mem needs 16-23 GB depending on the model file.\n", gb);
+            if (!eopt.low_mem && !eopt.precise && gb < 48)
+                fprintf(stderr, "warning: this Mac has %.0f GB of memory; without --low-mem the server needs 27-34 GB.\n"
+                                "         Consider --low-mem (15-23 GB, prompts 5-20%% slower).\n", gb);
+            else if (gb < 28)
+                fprintf(stderr, "warning: this Mac has %.0f GB of memory; the server needs 14-25 GB depending on the model file.\n", gb);
         }
     }
 

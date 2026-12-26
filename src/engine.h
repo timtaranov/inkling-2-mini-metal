@@ -13,10 +13,9 @@ class GGUF;
 struct EngineOptions {
     int max_ctx = 262144;      // hard limit on context length (tokens)
     int batch = 4096;          // prompt-processing batch size (tokens per GPU pass)
-    bool q8 = true;            // generation: 8-bit copies of the 16-bit weights (faster, Q8_0-level error)
-    bool gen4 = false;         // generation: 4-bit copies of attention QKV/O weights (faster decode, slight drift; output head stays Q8)
-    bool low_mem = false;      // prompt processing expands the packed experts of a layer on the fly (to 8-bit, or to
-                               // 16-bit without q8) instead of keeping expanded copies of all of them
+    bool precise = false;      // 16-bit prefill + original precision decode weights everywhere (implies --no-kv8 unless --kv8)
+    bool fast = false;         // 4-bit decode of attention projections and output head (faster decode, slight drift)
+    bool low_mem = false;      // do not cache 8-bit prefill copies of the 12 looped expert layers (saves ~12 GB RAM)
     bool kv8 = true;           // generation reads an 8-bit copy of the full-attention K/V caches: faster at long
                                // context (the cache read halves), slightly approximate, 50% more cache memory
     int draft = 0;             // generation: up to this many tokens (0..7) are drafted and verified in one multi-token
@@ -62,6 +61,17 @@ public:
 
     // Append one token to the sequence and evaluate it; logits() then predicts the following token.
     virtual void append(int32_t token) = 0;
+
+    // Save a full checkpoint with next-token logits at the current sequence end so the session can be
+    // stashed (e.g. when yielding to a queued request) and resumed via set_prompt() with zero re-eval.
+    virtual void checkpoint() {}
+
+    // Hint whether the current sequence ended cleanly (finish=stop) vs expects an imminent next turn
+    // (finish=tool_calls / length / yielded), used for stash eviction priority and tiered idle TTL.
+    virtual void mark_finish(bool /*stop*/) {}
+
+    // Reclaim any stashed sessions that have exceeded their idle TTL (call while idle / holding engine).
+    virtual void expire_stash() {}
 
     // n_vocab() floats, valid until the next set_prompt()/append()/reset().
     virtual const float * logits() = 0;
