@@ -66,6 +66,13 @@ public:
     // stashed (e.g. when yielding to a queued request) and resumed via set_prompt() with zero re-eval.
     virtual void checkpoint() {}
 
+    // Hint whether the current sequence ended cleanly (finish=stop) vs expects an imminent next turn
+    // (finish=tool_calls / length / yielded), used for stash eviction priority and tiered idle TTL.
+    virtual void mark_finish(bool /*stop*/) {}
+
+    // Reclaim any stashed sessions that have exceeded their idle TTL (call while idle / holding engine).
+    virtual void expire_stash() {}
+
     // n_vocab() floats, valid until the next set_prompt()/append()/reset().
     virtual const float * logits() = 0;
 

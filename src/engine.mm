@@ -479,6 +479,8 @@ public:
     bool set_prompt(const std::vector<int32_t> & tokens, const std::function<bool(int, int)> & progress) override;
     void append(int32_t token) override;
     void checkpoint() override;
+    void mark_finish(bool stop) override { activeFinishedStop = stop; }
+    void expire_stash() override;
     const float * logits() override {
         return specN ? (const float *) bLogitsM.contents + (size_t) specRow * hp.vocabPadded : (const float *) bLogits.contents;
     }
@@ -692,9 +694,14 @@ private:
         int frnnPos[FR_SLOTS];
         int frnnCur = 0;
         size_t bytes = 0;
+        bool finishedStop = false;   // true when session ended with finish=stop (evict first, shorter TTL)
+        double lastUsed = 0.0;       // monotonic timestamp when stashed / last touched
     };
     static const size_t MAX_STASH = 8;
     size_t maxStashBytes = 6ull << 30;   // set by stash_budget()
+    double stashTtlS = 300.0;            // idle TTL for unfinished / tool_calls stashed sessions (5 min)
+    double stashStopTtlS = 60.0;         // shorter idle TTL for completed finish=stop stashed sessions (1 min)
+    bool activeFinishedStop = false;     // set by mark_finish() at end of request
     static size_t stash_budget(const EngineOptions & opt);
     std::vector<SavedSession> stash;
     void stash_drop(SavedSession & s);
@@ -1759,6 +1766,7 @@ void EngineImpl::reset_active() {
     ngLast.clear();
     ngLast6.clear();
     ngIndexed = 0;
+    activeFinishedStop = false;
     for (int i = 0; i < FR_SLOTS; ++i) frnnPos[i] = -1;
 }
 
@@ -1791,23 +1799,55 @@ void EngineImpl::stash_clear() {
     stash.clear();
 }
 
+void EngineImpl::expire_stash() {
+    if (stash.empty()) return;
+    @autoreleasepool {
+        const double now = now_s();
+        bool dropped = false;
+        for (size_t i = 0; i < stash.size();) {
+            const double ttl = stash[i].finishedStop ? stashStopTtlS : stashTtlS;
+            const double age = now - stash[i].lastUsed;
+            if (ttl > 0 && age >= ttl) {
+                if (opt.verbose) fprintf(stderr, "engine: expired stashed session (%zu tokens, %.1f MB, idle %.0fs, %s)\n",
+                                         stash[i].seq.size(), stash[i].bytes / (1024.0 * 1024.0), age,
+                                         stash[i].finishedStop ? "finish=stop" : "ttl");
+                stash_drop(stash[i]);
+                stash.erase(stash.begin() + i);
+                dropped = true;
+            } else {
+                ++i;
+            }
+        }
+        if (dropped) rset_commit();
+    }
+}
+
 bool EngineImpl::stash_insert(SavedSession && s) {
+    expire_stash();
     if (s.bytes > maxStashBytes) {   // does not fit: leave the other stashes alone
         if (opt.verbose) fprintf(stderr, "engine: session not stashed (%zu tokens, %.1f MB is over the limit)\n",
                                  s.seq.size(), s.bytes / (1024.0 * 1024.0));
         stash_drop(s);
         return false;
     }
-    // Evict LRU (oldest) stashes if over count or memory budget
+    // Evict under count or memory budget: prioritize completed (finish=stop) sessions first, then LRU
     size_t totBytes = s.bytes;
     for (const auto & x : stash) totBytes += x.bytes;
     while (!stash.empty() && (stash.size() >= MAX_STASH || totBytes > maxStashBytes)) {
-        totBytes -= stash.front().bytes;
-        stash_drop(stash.front());
-        stash.erase(stash.begin());
+        size_t victim = 0;
+        for (size_t i = 0; i < stash.size(); ++i) {
+            if (stash[i].finishedStop) { victim = i; break; }
+        }
+        if (opt.verbose) fprintf(stderr, "engine: evicted stashed session (%zu tokens, %.1f MB, %s)\n",
+                                 stash[victim].seq.size(), stash[victim].bytes / (1024.0 * 1024.0),
+                                 stash[victim].finishedStop ? "finish=stop" : "lru");
+        totBytes -= stash[victim].bytes;
+        stash_drop(stash[victim]);
+        stash.erase(stash.begin() + victim);
     }
-    if (opt.verbose) fprintf(stderr, "engine: stashed session (%zu tokens, %.1f MB; %zu in stash)\n",
-                             s.seq.size(), s.bytes / (1024.0 * 1024.0), stash.size() + 1);
+    if (opt.verbose) fprintf(stderr, "engine: stashed session (%zu tokens, %.1f MB%s; %zu in stash)\n",
+                             s.seq.size(), s.bytes / (1024.0 * 1024.0),
+                             s.finishedStop ? ", finish=stop" : "", stash.size() + 1);
     stash.push_back(std::move(s));
     return true;
 }
@@ -1913,6 +1953,8 @@ bool EngineImpl::stash_current() {
     }
     SavedSession s;
     s.seq = std::move(seq);
+    s.finishedStop = activeFinishedStop;
+    s.lastUsed = now_s();
     // Keep only usable full checkpoints when stashed (light checkpoints can't survive SWA ring reuse):
     // preserve pinned shared-prefix checkpoints, the newest prompt-end checkpoint (for <think>-stripped
     // continuations), one pre-tail full checkpoint (so small tail edits don't fall back to token 0),
@@ -2072,6 +2114,7 @@ void EngineImpl::restore_stash(SavedSession && s, int targetLen) {
     ngLast.clear();
     ngLast6.clear();
     ngIndexed = 0;
+    activeFinishedStop = false;
     if (targetLen > kvCap) {
         ensure_kv(targetLen, false);
     } else {
@@ -3688,6 +3731,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     const double t0 = now_s();
     flush(true);
     settle();
+    expire_stash();
     dsEmaAcc = 1.5f; dsSkipLeft = 0; dsBackoff = 0; dsLastFromModel = false;
     tm = EngineTimings{};
     struct MatchInfo {
@@ -3755,6 +3799,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         if (bestSt.beyond) {
             // Non-destructive fork: preserve `chosen` in stash while cloning its shared prefix [0..usable)
             fork_from_stash(chosen, (int) bestSt.usable, (int) tokens.size(), bestSt.exactLogits);
+            chosen.lastUsed = now_s();
             stash_insert(std::move(chosen));
             if (bestSt.exactLogits && seq.size() == tokens.size()) {
                 tm.prompt_cached = (int) seq.size();
@@ -3806,6 +3851,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
                                  (size_t) hiWater, seq.size(), common, (now_s() - tr) * 1e3);
     }
     const size_t start = seq.size();
+    activeFinishedStop = false;
     const int total = (int) (tokens.size() - start);
     tm.prompt_cached = (int) start;
     // If this prompt shares a substantial un-checkpointed prefix (>= 512 tok) with an existing session
@@ -3868,6 +3914,7 @@ void EngineImpl::append(int32_t token) {
     if ((int) seq.size() >= opt.max_ctx) throw std::runtime_error("engine: context is full");
     if (token < 0 || token >= hp.vocab) throw std::runtime_error("engine: append() takes vocabulary tokens only");
     touch_use();
+    activeFinishedStop = false;
     const int pos = (int) seq.size();
     // a verified draft: its logits are already there
     if (specN && pos == specPos + specRow + 1 && specRow + 1 < specN && specTok[specRow + 1] == token) {
@@ -3945,6 +3992,8 @@ void EngineImpl::append(int32_t token) {
 
 EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     maxStashBytes = stash_budget(opt);
+    if (getenv("INK_STASH_TTL_S")) stashTtlS = std::max(0.0, atof(getenv("INK_STASH_TTL_S")));
+    if (getenv("INK_STASH_STOP_TTL_S")) stashStopTtlS = std::max(0.0, atof(getenv("INK_STASH_STOP_TTL_S")));
     profOn = getenv("INK_PROF") != nullptr;
     serialEnc = getenv("INK_SERIAL") != nullptr;
     if (getenv("INK_COMMIT")) commitEvery = std::max(0, atoi(getenv("INK_COMMIT")));

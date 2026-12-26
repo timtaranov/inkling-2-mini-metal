@@ -25,6 +25,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -229,6 +230,15 @@ struct EngineQueue {
             if (it != q.end()) q.erase(it);
         }
         cv.notify_all();
+    }
+
+    // Acquire only if completely idle (no active or queued requests) for background stash TTL sweeping
+    uint64_t try_acquire_idle() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!q.empty()) return 0;
+        const uint64_t id = next_id++;
+        q.push_back(id);
+        return id;
     }
 };
 
@@ -458,6 +468,7 @@ GenStats generate(Context & ctx, const GenParams & gp, const CancelFn & cancelle
         if (!send()) st.cancelled = true;
     }
     if (gp.chat && parser.n_tool_calls() > 0 && std::strcmp(st.finish, "stop") == 0) st.finish = "tool_calls";
+    if (!st.cancelled) engine.mark_finish(std::strcmp(st.finish, "stop") == 0);
     st.gen_ms = gen_active_ms;
     return st;
 }
@@ -1092,7 +1103,21 @@ int run_server(Engine & engine, Tokenizer & tokenizer, const GGUF & gguf, const 
 
     printf("listening on http://%s:%d\n", options.host.c_str(), port);
     fflush(stdout);
+    std::atomic<bool> reaper_stop{false};
+    std::thread reaper([&ctx, &reaper_stop] {
+        int ticks = 0;
+        while (!reaper_stop.load() && !g_shutdown.load()) {
+            usleep(200 * 1000);
+            if (++ticks % 25 != 0) continue;   // sweep every ~5s when idle
+            if (uint64_t id = ctx.engine_queue.try_acquire_idle()) {
+                ctx.engine.expire_stash();
+                ctx.engine_queue.release(id);
+            }
+        }
+    });
     const bool ok = svr.listen_after_bind();
+    reaper_stop.store(true);
+    if (reaper.joinable()) reaper.join();
     g_server = nullptr;
     return ok || g_shutdown ? 0 : 1;
 }
