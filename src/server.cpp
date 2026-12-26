@@ -424,7 +424,7 @@ GenStats generate(Context & ctx, const GenParams & gp, const CancelFn & cancelle
             fprintf(stderr, "server: generating... %d tokens (%.1f tok/s)\n", st.n_gen, cur_ms > 0 ? st.n_gen * 1000.0 / cur_ms : 0.0);
         }
 
-        // Cooperative time-sliced preemption: after >= 256 tokens and >= 3s in this slice, yield to any
+        // Cooperative time-sliced preemption: after >= 512 tokens and >= 6s in this slice, yield to any
         // queued request so a long final response never blocks waiting subagent tool calls for minutes.
         if (slice_tok >= kSliceMinTokens && ctx.engine_queue.has_waiters()) {
             const double slice_ms = std::chrono::duration<double, std::milli>(Clock::now() - slice_start).count();

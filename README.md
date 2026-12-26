@@ -24,7 +24,7 @@ The full tables are under [Speed](#speed).*
   systems do not have.
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
 - Memory: 27–34 GB depending on the model file (15–23 GB with `--low-mem`), plus the context cache
-  ([by file](docs/design.md#model-files-and-memory)).
+  ([by file](docs/design.md#model-files-and-memory)) and [other cached conversations](#several-chats-and-subagents).
 - A GGUF file of Inkling 2 Mini.
 
 ## Quick start
@@ -168,20 +168,32 @@ With `--fast`, generation on the same requests (prompts run at the speeds above)
   tokens it changed the most likely next token in 3 of 128 steps. `--no-kv8` turns it off, which makes
   generation about 20% slower at that length ([details](docs/design.md#--kv8-and---no-kv8)).
 - **Follow-up turns:** adding 70 tokens to a cached 41K-token conversation takes 0.17 s
-  before the first token, 400 tokens at 102K take 0.34 s. A long conversation also
-  survives an unrelated request in between, such as a client asking for a title: up to about 128K
-  tokens on a 128 GB Mac, less on smaller ones and with `--low-mem`.
+  before the first token, 400 tokens at 102K take 0.34 s.
+
+## Several chats and subagents
+
+The model answers one request at a time, but clients can send several at once:
+
+- **Requests take turns.** They run first come, first served. A long answer pauses for waiting requests after
+  at least 512 tokens and 6 seconds, then continues where it stopped, so a short request waits seconds,
+  not minutes. Processing a prompt is not paused.
+- **Up to eight other conversations stay cached,** so switching between them re-processes only what is new:
+  returning to a 60K-token conversation takes 0.2 s.
+- **Subagents share a common beginning,** such as the same system prompt and files, instead of each
+  processing it again.
+- **Memory is bounded.** On a 128 GB Mac the cached conversations take up to 32 GB on top of the figures above
+  (less on smaller ones, 3 GB with `--low-mem`). Each is dropped after 5 minutes without use; the current one is kept.
+
+[docs/design.md](docs/design.md#several-conversations) has the measurements and the details.
 
 ## Limitations
 
-- One model architecture, one request at a time.
+- One model architecture. Requests share one engine and take turns; they do not run in parallel.
 - Text and images only; images must be sent inline (base64).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
 - Prompts are processed with 8-bit copies of the weights by default, which is not exact
   (`--precise` selects 16 bits); the 8-bit attention cache (`--no-kv8` turns it off) and `--fast` are
   approximations too.
-- Conversations set aside for later take memory on top of the figures above: up to 12 GB on Macs with
-  96 GB or more, 6 GB on smaller ones, 3 GB with `--low-mem`.
 - The older `dspark-Inkling-2-Mini-BF16.gguf` draft model layout is rejected.
 
 [docs/design.md](docs/design.md#limitations-in-detail) has the details and the measurements.

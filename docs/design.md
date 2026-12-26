@@ -76,16 +76,16 @@ Memory is the process footprint after 2.4K-token requests, without a draft model
 - **Every expert tensor is stored once,** in the packed form that generation reads. On top of that the default
   keeps 8-bit copies of the experts of the 12 blocks that run three times per token (12 GB).
 - **The draft model** adds 1–2 GB at short context and 3–4 GB at 100K tokens.
-- **Conversations set aside** (see [How it works](#how-it-works)) add up to 12 GB, 6 GB or 3 GB
-  depending on the Mac and the mode.
+- **Conversations set aside** come on top: up to 32 GB on a 128 GB Mac
+  ([limits](#several-conversations)).
 - The server warns at start-up when the Mac has less than 48 GB and neither `--low-mem` nor
   `--precise` was given, or less than 28 GB in any mode.
 
 ## Running the server
 
 Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
-`/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. One request runs at a
-time; others queue. Each request is logged with its prompt and generation speed.
+`/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. Requests take
+turns ([details](#several-conversations)). Each request is logged with its prompt and generation speed.
 
 The server listens on localhost only by default. `--api-key` adds a bearer-token check, but it
 is a plain HTTP server meant for local use: put it behind a proxy before exposing it to a network.
@@ -245,9 +245,37 @@ GGUF and measured smaller than the difference between llama.cpp's own Metal and 
 40K-token prompt. Where the file's rows are Q8_0 already, that buys no accuracy. Memory is about that of
 `--low-mem`, because no 8-bit expert copies are made.
 
+## Several conversations
+
+The engine holds one active conversation. Requests wait in a first-come, first-served queue; one whose client goes away leaves it.
+
+- **Taking turns.** When another request is waiting, an answer that has run for at least 512 tokens and 6 seconds
+  in its turn saves a checkpoint with its next-token logits, goes to the back of the queue and later resumes from
+  it without evaluating anything again. Prompt processing is not interrupted, so a long new prompt still holds the others up.
+  Reported generation speed leaves out the time spent waiting.
+- **Conversations set aside.** When a request does not continue the active conversation, that one is kept: at most eight,
+  within a memory limit of 32 GB on Macs with 128 GB of memory, 20 GB with 96 GB, 12 GB with 64 GB, 6 GB below that and 3 GB with `--low-mem`. With the draft model one takes 1.4 GB at 12K tokens and 3.3 GB at 62K. Over the limit, conversations whose last answer
+  ended normally go first, then the least recently used. One that is larger than the limit by itself is not kept.
+- **Expiry.** A conversation set aside is dropped after 5 minutes without use. `INK_STASH_TTL_S` sets that for
+  conversations whose last answer ended in a tool call or at the token limit, `INK_STASH_STOP_TTL_S` for those that
+  ended normally; 0 turns it off. The active conversation does not expire.
+- **Shared beginnings.** A request that branches off a cached conversation gets a copy of the shared part, and the original stays
+  as it is. When a new prompt shares at least 512 tokens with a cached conversation beyond the last checkpoint, a
+  checkpoint is made where they part, so the requests after it can start there.
+
+Measured on 2026-12-26 with Q4_K_XL:
+
+| | Result |
+|---|---|
+| 2,200-token answer (no draft model) with three short requests during it | same text as alone; 89 instead of 95 tok/s; resumed in 7–18 ms |
+| Those short requests, from sending to complete answer | 5–6 s |
+| Four subagents at once with 12K tokens in common, first turn | 12,453, 4,283, 499 and 514 tokens evaluated |
+| Their second turn | 15–170 tokens evaluated, 0.1–0.2 s each |
+| Return to a 60K-token conversation after an unrelated request | 0.1–0.2 s (17 s to evaluate it) |
+@MEM@
 ## Limitations in detail
 
-- One model architecture, one request at a time. Text and images only: no audio or video.
+- One model architecture; requests take turns instead of running in parallel. Text and images only: no audio or video.
 - Images must be sent inline (base64); remote URLs are refused. EXIF rotation is not applied.
   Very large settings of `--image-max-tokens` are slow to encode (4 s for 4,000 tokens).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
@@ -257,13 +285,6 @@ GGUF and measured smaller than the difference between llama.cpp's own Metal and 
   (`--no-kv8` turns it off) and `--fast` are approximations. Drafted generation matches non-drafted generation only to rounding noise,
   though its sampling distribution is the same.
 - The older `dspark-Inkling-2-Mini-BF16.gguf` draft model layout is rejected.
-- A conversation is set aside only if it fits: 12 GB on Macs with 96 GB of memory or more (128 GB with
-  `--precise`), 6 GB on smaller ones, 3 GB with `--low-mem`. With the draft model one takes 2.7 GB at 20K
-  tokens, 5.3 GB at 60K and 10 GB at 100K. Caches double in size, so by size 12 GB is enough up to about
-  128K tokens, 6 GB up to 65K and 3 GB up to 32K; beyond that, an unrelated request makes the server
-  evaluate the conversation again.
-- An unrelated request that shares a long beginning with the conversation (4,096 tokens or more, such as
-  the same system prompt) rewinds the conversation instead of setting it aside.
 
 ## How it works
 
@@ -319,10 +340,8 @@ rest.
   the last 6 tokens repeat an earlier stretch and at least 4 tokens followed there, those tokens
   become the drafts of the pass and the draft model is not run.
 - All paths share one KV cache and convolution state.
-- **Conversations set aside.** When a prompt cannot reuse the current conversation, its caches and
-  checkpoints are kept (up to two conversations, within a memory limit) and restored when a later prompt continues it.
-  That adds 14–16 ms to the unrelated request; coming back to a 60K-token conversation takes 35 ms.
-  One that is over the limit is dropped without displacing the others.
+- **Conversations set aside** keep their 16-bit caches and a few checkpoints. The 8-bit copy of the attention cache is
+  not kept but computed again on the GPU on return. Caches double in size up to 16K tokens, then grow in steps of 8K, and of 16K above 64K.
 - **The image encoder** (`--mmproj`) is a separate 23-block vision transformer (width 1024,
   20-pixel patches, 2-D rotary position embedding, 2 × 2 patch merge, two-layer projector) that
   runs in one GPU command buffer per image on the same matmul primitive, with FP16 weights. Its
