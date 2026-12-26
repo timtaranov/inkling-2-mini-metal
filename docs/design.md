@@ -272,7 +272,8 @@ Measured on 2026-12-26 with Q4_K_XL:
 | Four subagents at once with 12K tokens in common, first turn | 12,453, 4,283, 499 and 514 tokens evaluated |
 | Their second turn | 15–170 tokens evaluated, 0.1–0.2 s each |
 | Return to a 60K-token conversation after an unrelated request | 0.1–0.2 s (17 s to evaluate it) |
-@MEM@
+| Memory with four 60K-token conversations (draft model) | 34 GB at start, 49 GB with all four, 41 GB after 5 minutes without requests |
+
 ## Limitations in detail
 
 - One model architecture; requests take turns instead of running in parallel. Text and images only: no audio or video.
