@@ -478,6 +478,7 @@ public:
     int max_ctx() const override { return opt.max_ctx; }
     bool set_prompt(const std::vector<int32_t> & tokens, const std::function<bool(int, int)> & progress) override;
     void append(int32_t token) override;
+    void checkpoint() override;
     const float * logits() override {
         return specN ? (const float *) bLogitsM.contents + (size_t) specRow * hp.vocabPadded : (const float *) bLogits.contents;
     }
@@ -528,7 +529,7 @@ private:
     void mm4_tile(int N, B W, uint32_t rows, uint32_t K, B x, uint32_t ldx, B y, uint32_t ldy, float cap = 0, bool needSum = true);
 
     // ---- forward
-    void ensure_kv(int upto);
+    void ensure_kv(int upto, bool copyKv8 = true);
     void forward_batch(const int32_t * toks, int N, int pos0, bool wantLogits);
     void decode_token(int32_t tok, int pos);
     void control(int N, const LayerW & L, int c, B x, B msg, size_t normOff, B outH, bool wantF32);
@@ -646,7 +647,8 @@ private:
     // state
     int NB_ = 0;       // batch capacity
     uint32_t swaCap = 0;
-    int kvCap = 0;     // capacity (positions) of the full-attention caches
+    int kvCap = 0;     // capacity (positions) of the active full-attention FP16 caches
+    int kv8Cap = 0;    // capacity (positions) of the reusable active --kv8 buffers (kept across stash/restore)
     std::vector<id<MTLBuffer>> kvK, kvV;   // per visit
     id<MTLBuffer> convSt[2];
     int convCur = 0;
@@ -664,6 +666,7 @@ private:
         int pos = 0;
         bool full = false;
         bool promptEnd = false;
+        bool pinned = false;         // shared prefix boundary: preserve across turns and stashes
         std::vector<float> conv;
         std::vector<uint8_t> swa;
         std::vector<float> logits;   // prompt-end checkpoints: the next-token logits
@@ -671,32 +674,38 @@ private:
     std::vector<Checkpoint> ckpts;   // sorted by pos
     int hiWater = 0;                 // highest sequence length reached since the last reset
     int lastFullPos = 0;
-    void save_checkpoint(bool full, bool promptEnd);
+    void save_checkpoint(bool full, bool promptEnd, bool pinned = false, bool saveLogits = false);
     bool restore_checkpoint(int maxPos, bool needLogits = false);
     bool light_valid(int pos) const { return hiWater - (pos - (hp.window - 1)) <= (int) swaCap; }
     void reset_active();
 
-    // Prompt-cache session stash: keeps up to 2 displaced conversations (full-attn KV + DSpark KV +
-    // checkpoints) so auxiliary requests (title/summary) don't wipe a long active coding session.
+    // Prompt-cache session stash: keeps up to 8 displaced conversations (full-attn KV + DSpark KV +
+    // checkpoints, bounded by maxStashBytes) so parallel subagents and auxiliary calls don't thrash
+    // each other's KV caches, and new subagents can non-destructively fork shared prefixes.
     struct SavedSession {
         std::vector<int32_t> seq;
         std::vector<Checkpoint> ckpts;
         int kvCap = 0, hiWater = 0, lastFullPos = 0;
-        std::vector<id<MTLBuffer>> kvK, kvV, kvK8, kvV8;
-        std::vector<id<MTLBuffer>> dsK, dsV, dsK8, dsV8;
+        std::vector<id<MTLBuffer>> kvK, kvV;
+        std::vector<id<MTLBuffer>> dsK, dsV;
         std::vector<float> conv, frnn;
         int frnnPos[FR_SLOTS];
         int frnnCur = 0;
         size_t bytes = 0;
     };
-    static const size_t MAX_STASH = 2;
+    static const size_t MAX_STASH = 8;
     size_t maxStashBytes = 6ull << 30;   // set by stash_budget()
     static size_t stash_budget(const EngineOptions & opt);
     std::vector<SavedSession> stash;
     void stash_drop(SavedSession & s);
     void stash_clear();
-    void stash_current();
-    void restore_stash(SavedSession && s);
+    bool stash_insert(SavedSession && s);
+    size_t active_stash_bytes() const;
+    void upgrade_checkpoint_to_full(int idx);
+    void rebuild_kv8(int nPos);
+    bool stash_current();
+    void restore_stash(SavedSession && s, int targetLen = 0);
+    bool fork_from_stash(const SavedSession & s, int maxPos, int targetLen, bool needLogits = false);
     void ensure_kv_scratch(int cap);
 
     // scratch
@@ -1626,18 +1635,24 @@ void EngineImpl::alloc_state() {
     reset();
 }
 
-void EngineImpl::save_checkpoint(bool full, bool promptEnd) {
+void EngineImpl::save_checkpoint(bool full, bool promptEnd, bool pinned, bool saveLogits) {
     const int pos = (int) seq.size();
     if (pos == 0) return;
+    bool keepPinned = pinned;
     for (size_t i = 0; i < ckpts.size();) {
-        if (ckpts[i].pos == pos) ckpts.erase(ckpts.begin() + i);
-        else ++i;
+        if (ckpts[i].pos == pos) {
+            keepPinned = keepPinned || ckpts[i].pinned;
+            ckpts.erase(ckpts.begin() + i);
+        } else {
+            ++i;
+        }
     }
     Checkpoint c;
     c.pos = pos;
     c.full = full;
     c.promptEnd = promptEnd;
-    if (promptEnd) c.logits.assign((const float *) bLogits.contents, (const float *) bLogits.contents + hp.vocab);
+    c.pinned = keepPinned;
+    if (promptEnd || saveLogits) c.logits.assign((const float *) bLogits.contents, (const float *) bLogits.contents + hp.vocab);
     const size_t nconv = visits.size() * (hp.NCONV - 1) * CH;
     c.conv.resize(nconv);
     memcpy(c.conv.data(), convSt[convCur].contents, nconv * 4);
@@ -1666,8 +1681,34 @@ void EngineImpl::save_checkpoint(bool full, bool promptEnd) {
         for (size_t i = 0; i < ckpts.size(); ++i) if (!ckpts[i].full) { ckpts.erase(ckpts.begin() + i); break; }
     }
     while (count(true) > 12) {
-        for (size_t i = 0; i < ckpts.size(); ++i) if (ckpts[i].full) { ckpts.erase(ckpts.begin() + i); break; }
+        size_t victim = ckpts.size();
+        // Prefer evicting non-pinned, non-promptEnd checkpoints first (e.g. older mid-generation yield checkpoints)
+        for (size_t i = 0; i < ckpts.size(); ++i) {
+            if (ckpts[i].full && !ckpts[i].pinned && !ckpts[i].promptEnd) { victim = i; break; }
+        }
+        if (victim == ckpts.size()) {
+            for (size_t i = 0; i < ckpts.size(); ++i) {
+                if (ckpts[i].full && !ckpts[i].pinned) { victim = i; break; }
+            }
+        }
+        if (victim == ckpts.size()) {
+            for (size_t i = 0; i < ckpts.size(); ++i) if (ckpts[i].full) { victim = i; break; }
+        }
+        if (victim < ckpts.size()) ckpts.erase(ckpts.begin() + victim);
+        else break;
     }
+}
+
+void EngineImpl::checkpoint() {
+    if (seq.empty()) return;
+    flush(true);
+    if (specN) {
+        memcpy(bLogits.contents, (const float *) bLogitsM.contents + (size_t) specRow * hp.vocabPadded, (size_t) hp.vocab * 4);
+    }
+    settle();
+    // promptEnd = false (so <think>-stripped next turns don't mistake a yield point for a diverged branch),
+    // saveLogits = true (so resuming this exact sequence via set_prompt() evaluates 0 tokens).
+    save_checkpoint(true, false, false, true);
 }
 
 // restore the newest usable checkpoint at or below maxPos; false if there is none
@@ -1727,22 +1768,22 @@ void EngineImpl::reset() {
     reset_active();
 }
 
-// Memory for conversations set aside: a 100K-token one takes about 10 GB with the draft model and --kv8
+// Memory for conversations set aside (FP16 KV + checkpoints only; --kv8 is regenerated on GPU on restore,
+// so a 100K-token session takes ~4.5-5.5 GB instead of ~8.8 GB).
 size_t EngineImpl::stash_budget(const EngineOptions & opt) {
     if (opt.low_mem) return 3ull << 30;
     const uint64_t ram = [NSProcessInfo processInfo].physicalMemory;
-    return ram >= ((!opt.precise ? 96ull : 128ull) << 30) ? 12ull << 30 : 6ull << 30;
+    if (ram >= (128ull << 30)) return 32ull << 30;
+    if (ram >= (96ull << 30))  return 20ull << 30;
+    if (ram >= (64ull << 30))  return 12ull << 30;
+    return 6ull << 30;
 }
 
 void EngineImpl::stash_drop(SavedSession & s) {
     for (auto & b : s.kvK) drop_buf(b);
     for (auto & b : s.kvV) drop_buf(b);
-    for (auto & b : s.kvK8) drop_buf(b);
-    for (auto & b : s.kvV8) drop_buf(b);
     for (auto & b : s.dsK) drop_buf(b);
     for (auto & b : s.dsV) drop_buf(b);
-    for (auto & b : s.dsK8) drop_buf(b);
-    for (auto & b : s.dsV8) drop_buf(b);
 }
 
 void EngineImpl::stash_clear() {
@@ -1750,15 +1791,149 @@ void EngineImpl::stash_clear() {
     stash.clear();
 }
 
-void EngineImpl::stash_current() {
-    if (seq.empty() || kvCap == 0) { reset_active(); return; }
+bool EngineImpl::stash_insert(SavedSession && s) {
+    if (s.bytes > maxStashBytes) {   // does not fit: leave the other stashes alone
+        if (opt.verbose) fprintf(stderr, "engine: session not stashed (%zu tokens, %.1f MB is over the limit)\n",
+                                 s.seq.size(), s.bytes / (1024.0 * 1024.0));
+        stash_drop(s);
+        return false;
+    }
+    // Evict LRU (oldest) stashes if over count or memory budget
+    size_t totBytes = s.bytes;
+    for (const auto & x : stash) totBytes += x.bytes;
+    while (!stash.empty() && (stash.size() >= MAX_STASH || totBytes > maxStashBytes)) {
+        totBytes -= stash.front().bytes;
+        stash_drop(stash.front());
+        stash.erase(stash.begin());
+    }
+    if (opt.verbose) fprintf(stderr, "engine: stashed session (%zu tokens, %.1f MB; %zu in stash)\n",
+                             s.seq.size(), s.bytes / (1024.0 * 1024.0), stash.size() + 1);
+    stash.push_back(std::move(s));
+    return true;
+}
+
+size_t EngineImpl::active_stash_bytes() const {
+    if (seq.empty() || kvCap == 0) return 0;
+    size_t bytes = 0;
+    for (size_t v = 0; v < visits.size(); ++v) {
+        if (layers[visits[v].layer].swa) continue;
+        if (kvK[v]) bytes += kvK[v].length + kvV[v].length;
+    }
+    if (dsOn) {
+        for (size_t l = 0; l < dsK.size(); ++l) {
+            if (dsK[l]) bytes += dsK[l].length + dsV[l].length;
+        }
+    }
+    for (const auto & c : ckpts) {
+        if (c.full) bytes += c.swa.size() + c.conv.size() * 4 + c.logits.size() * 4;
+    }
+    if (ckpts.empty() || !ckpts.back().full || ckpts.back().pos != (int) seq.size()) {
+        size_t nswa = 0;
+        for (const auto & vv : visits) nswa += layers[vv.layer].swa ? 1 : 0;
+        const size_t w = (size_t) std::min((int) seq.size(), hp.window);
+        bytes += nswa * 2 * w * hp.NKV * hp.DH * 2 + visits.size() * (hp.NCONV - 1) * CH * 4;
+    }
+    return bytes;
+}
+
+void EngineImpl::rebuild_kv8(int nPos) {
+    if (!opt.kv8 || kvCap <= 0) return;
+    const size_t DKV = hp.NKV * hp.DH, rowB = hp.NKV * 2 + DKV;
+    const bool grow = kvCap > kv8Cap;
+    const int targetCap = grow ? kvCap : kv8Cap;
+    kvK8.resize(visits.size());
+    kvV8.resize(visits.size());
+    wantConcurrent = true;
+    bool any = false;
+    for (size_t v = 0; v < visits.size(); ++v) {
+        if (layers[visits[v].layer].swa) continue;
+        if (grow || !kvK8[v]) {
+            drop_buf(kvK8[v]); drop_buf(kvV8[v]);
+            kvK8[v] = new_buf((size_t) targetCap * rowB, true);
+            kvV8[v] = new_buf((size_t) targetCap * rowB, true);
+        }
+        if (nPos > 0) {
+            KV8Args ka{0u, (uint32_t) nPos, 0, 0};
+            if (any) par();
+            groups("k_kv_q8", ka, {B(kvK[v]), B(kvK8[v])}, hp.NKV, (size_t) nPos, 32);
+            par();
+            groups("k_kv_q8", ka, {B(kvV[v]), B(kvV8[v])}, hp.NKV, (size_t) nPos, 32);
+            any = true;
+        }
+    }
+    if (dsOn) {
+        dsK8.resize(dsK.size());
+        dsV8.resize(dsK.size());
+        for (size_t l = 0; l < dsK.size(); ++l) {
+            if (dsSwa[l]) continue;
+            if (grow || !dsK8[l]) {
+                drop_buf(dsK8[l]); drop_buf(dsV8[l]);
+                dsK8[l] = new_buf((size_t) targetCap * rowB, true);
+                dsV8[l] = new_buf((size_t) targetCap * rowB, true);
+            }
+            if (nPos > 0) {
+                KV8Args ka{0u, (uint32_t) nPos, 0, 0};
+                if (any) par();
+                groups("k_kv_q8", ka, {B(dsK[l]), B(dsK8[l])}, hp.NKV, (size_t) nPos, 32);
+                par();
+                groups("k_kv_q8", ka, {B(dsV[l]), B(dsV8[l])}, hp.NKV, (size_t) nPos, 32);
+                any = true;
+            }
+        }
+    }
+    if (grow) kv8Cap = targetCap;
+    if (any) flush(true);
+}
+
+void EngineImpl::upgrade_checkpoint_to_full(int idx) {
+    if (idx < 0 || idx >= (int) ckpts.size()) return;
+    Checkpoint & c = ckpts[idx];
+    if (c.full || !light_valid(c.pos)) return;
+    const size_t DKV = hp.NKV * hp.DH, rowB = DKV * 2;
+    const int w = std::min(c.pos, hp.window);
+    size_t nswa = 0;
+    for (const auto & vv : visits) nswa += layers[vv.layer].swa ? 1 : 0;
+    c.swa.resize(nswa * 2 * (size_t) w * rowB);
+    uint8_t * dst = c.swa.data();
+    for (size_t v = 0; v < visits.size(); ++v) {
+        if (!layers[visits[v].layer].swa) continue;
+        for (id<MTLBuffer> b : {kvK[v], kvV[v]}) {
+            const uint8_t * src = (const uint8_t *) b.contents;
+            for (int q = c.pos - w; q < c.pos; ++q, dst += rowB) memcpy(dst, src + (size_t) (q & (swaCap - 1)) * rowB, rowB);
+        }
+    }
+    c.full = true;
+}
+
+bool EngineImpl::stash_current() {
+    if (seq.empty() || kvCap == 0) { reset_active(); return false; }
     // Ensure a full checkpoint exists at the current position so SWA windows can be restored cleanly
     if (ckpts.empty() || !ckpts.back().full || ckpts.back().pos != (int) seq.size()) {
         save_checkpoint(true, false);
     }
     SavedSession s;
     s.seq = std::move(seq);
-    s.ckpts = std::move(ckpts);
+    // Keep only usable full checkpoints when stashed (light checkpoints can't survive SWA ring reuse):
+    // preserve pinned shared-prefix checkpoints, the newest prompt-end checkpoint (for <think>-stripped
+    // continuations), one pre-tail full checkpoint (so small tail edits don't fall back to token 0),
+    // and the final position checkpoint (for direct continuation).
+    int lastFullIdx = -1, lastPromptEndIdx = -1, prevFullIdx = -1;
+    for (int i = 0; i < (int) ckpts.size(); ++i) {
+        if (!ckpts[i].full) continue;
+        lastFullIdx = i;
+        if (ckpts[i].promptEnd) lastPromptEndIdx = i;
+    }
+    const int tailRef = lastPromptEndIdx >= 0 ? lastPromptEndIdx : lastFullIdx;
+    for (int i = tailRef - 1; i >= 0; --i) {
+        if (ckpts[i].full) { prevFullIdx = i; break; }
+    }
+    for (int i = 0; i < (int) ckpts.size(); ++i) {
+        if (!ckpts[i].full) continue;
+        if (i == lastFullIdx || i == lastPromptEndIdx || i == prevFullIdx || ckpts[i].pinned) {
+            s.ckpts.push_back(std::move(ckpts[i]));
+        }
+    }
+    ckpts.clear();
     s.kvCap = kvCap;
     s.hiWater = hiWater;
     s.lastFullPos = lastFullPos;
@@ -1773,17 +1948,11 @@ void EngineImpl::stash_current() {
     }
     s.kvK.resize(visits.size());
     s.kvV.resize(visits.size());
-    if (opt.kv8 && !kvK8.empty()) { s.kvK8.resize(visits.size()); s.kvV8.resize(visits.size()); }
     for (size_t v = 0; v < visits.size(); ++v) {
         if (layers[visits[v].layer].swa) continue;
         s.kvK[v] = kvK[v]; s.kvV[v] = kvV[v];
         if (kvK[v]) s.bytes += kvK[v].length + kvV[v].length;
         kvK[v] = nil; kvV[v] = nil;
-        if (opt.kv8 && v < kvK8.size()) {
-            s.kvK8[v] = kvK8[v]; s.kvV8[v] = kvV8[v];
-            if (kvK8[v]) s.bytes += kvK8[v].length + kvV8[v].length;
-            kvK8[v] = nil; kvV8[v] = nil;
-        }
     }
     if (dsOn) {
         s.dsK = dsK; s.dsV = dsV;
@@ -1791,57 +1960,99 @@ void EngineImpl::stash_current() {
             if (dsK[l]) s.bytes += dsK[l].length + dsV[l].length;
             dsK[l] = nil; dsV[l] = nil;
         }
-        if (opt.kv8 && !dsK8.empty()) {
-            s.dsK8 = dsK8; s.dsV8 = dsV8;
-            for (size_t l = 0; l < dsK8.size(); ++l) {
-                if (dsK8[l]) s.bytes += dsK8[l].length + dsV8[l].length;
-                dsK8[l] = nil; dsV8[l] = nil;
-            }
-        }
     }
+    // Note: active --kv8 buffers (kvK8/kvV8/dsK8/dsV8, capacity kv8Cap) stay allocated and are reused
+    // in-place by the next active session (zero extra RAM, avoids ~100-150 ms VM alloc/fault on swaps).
     for (const auto & c : s.ckpts) s.bytes += c.swa.size() + c.conv.size() * 4 + c.logits.size() * 4;
     kvCap = 0;
-    if (s.bytes > maxStashBytes) {   // does not fit: leave the other stashes alone
-        if (opt.verbose) fprintf(stderr, "engine: session not stashed (%zu tokens, %.1f MB is over the limit)\n", s.seq.size(), s.bytes / (1024.0 * 1024.0));
-        stash_drop(s);
-        reset_active();
-        return;
-    }
-    // Evict oldest stashes if over count or memory budget
-    size_t totBytes = s.bytes;
-    for (const auto & x : stash) totBytes += x.bytes;
-    while (!stash.empty() && (stash.size() >= MAX_STASH || totBytes > maxStashBytes)) {
-        totBytes -= stash.front().bytes;
-        stash_drop(stash.front());
-        stash.erase(stash.begin());
-    }
-    if (opt.verbose) fprintf(stderr, "engine: stashed session (%zu tokens, %.1f MB)\n", s.seq.size(), s.bytes / (1024.0 * 1024.0));
-    stash.push_back(std::move(s));
     reset_active();
+    return stash_insert(std::move(s));
 }
 
-void EngineImpl::restore_stash(SavedSession && s) {
-    // Drop any leftover active full-attn buffers
+bool EngineImpl::fork_from_stash(const SavedSession & s, int maxPos, int targetLen, bool needLogits) {
+    const double t0 = now_s();
+    int best = -1;
+    for (int i = (int) s.ckpts.size() - 1; i >= 0; --i) {
+        const Checkpoint & c = s.ckpts[i];
+        if (!c.full || c.pos > maxPos) continue;
+        if (needLogits && (c.pos != maxPos || c.logits.empty())) break;
+        best = i;
+        break;
+    }
+    if (best < 0) return false;
+    const int pos = s.ckpts[best].pos;
+    // Drop any leftover active full-attn / DSpark FP16 buffers (keep reusable --kv8 buffers in place)
+    for (size_t v = 0; v < visits.size(); ++v) {
+        if (layers[visits[v].layer].swa) continue;
+        drop_buf(kvK[v]); drop_buf(kvV[v]);
+        kvK[v] = nil; kvV[v] = nil;
+    }
+    if (dsOn) {
+        for (size_t l = 0; l < dsK.size(); ++l) {
+            drop_buf(dsK[l]); drop_buf(dsV[l]); dsK[l] = nil; dsV[l] = nil;
+        }
+    }
+    kvCap = 0;
+    reset_active();
+    ensure_kv(std::max(targetLen, pos), false);
+
+    const size_t DKV = hp.NKV * hp.DH, rowB = DKV * 2;
+    const size_t nBytes = (size_t) pos * rowB;
+    std::vector<std::pair<void *, const void *>> copies;
+    copies.reserve(32);
+    for (size_t v = 0; v < visits.size(); ++v) {
+        if (layers[visits[v].layer].swa) continue;
+        if (v < s.kvK.size() && s.kvK[v]) {
+            copies.push_back({kvK[v].contents, s.kvK[v].contents});
+            copies.push_back({kvV[v].contents, s.kvV[v].contents});
+        }
+    }
+    if (dsOn) {
+        for (size_t l = 0; l < dsK.size(); ++l) {
+            if (l < s.dsK.size() && s.dsK[l] && dsK[l]) {
+                copies.push_back({dsK[l].contents, s.dsK[l].contents});
+                copies.push_back({dsV[l].contents, s.dsV[l].contents});
+            }
+        }
+        if (bDsFrnn && !s.frnn.empty()) {
+            memcpy(bDsFrnn.contents, s.frnn.data(), s.frnn.size() * 4);
+            for (int i = 0; i < FR_SLOTS; ++i) frnnPos[i] = (s.frnnPos[i] < pos) ? s.frnnPos[i] : -1;
+            frnnCur = s.frnnCur;
+        }
+    }
+    if (!copies.empty() && nBytes > 0) {
+        auto * cp = copies.data();
+        dispatch_apply(copies.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            memcpy(cp[i].first, cp[i].second, nBytes);
+        });
+    }
+    rebuild_kv8(pos);
+    seq.assign(s.seq.begin(), s.seq.begin() + pos);
+    ckpts.clear();
+    for (int i = 0; i <= best; ++i) {
+        if (s.ckpts[i].full) ckpts.push_back(s.ckpts[i]);
+    }
+    lastFullPos = pos;
+    hiWater = pos + (int) swaCap + 1;
+    convCur = 0;
+    restore_checkpoint(pos, needLogits);
+    if (opt.verbose) fprintf(stderr, "engine: forked prefix (%d / %zu tokens) from stashed session in %.1f ms\n",
+                             pos, s.seq.size(), (now_s() - t0) * 1e3);
+    return true;
+}
+
+void EngineImpl::restore_stash(SavedSession && s, int targetLen) {
+    // Drop any leftover active full-attn FP16 buffers (keep reusable --kv8 buffers in place)
     for (size_t v = 0; v < visits.size(); ++v) {
         if (layers[visits[v].layer].swa) continue;
         drop_buf(kvK[v]); drop_buf(kvV[v]);
         kvK[v] = s.kvK[v]; kvV[v] = s.kvV[v];
-        if (opt.kv8 && v < s.kvK8.size()) {
-            kvK8.resize(visits.size()); kvV8.resize(visits.size());
-            drop_buf(kvK8[v]); drop_buf(kvV8[v]);
-            kvK8[v] = s.kvK8[v]; kvV8[v] = s.kvV8[v];
-        }
     }
     if (dsOn) {
         for (size_t l = 0; l < dsK.size(); ++l) {
             drop_buf(dsK[l]); drop_buf(dsV[l]);
             dsK[l] = l < s.dsK.size() ? s.dsK[l] : nil;
             dsV[l] = l < s.dsV.size() ? s.dsV[l] : nil;
-            if (opt.kv8 && !dsSwa[l] && l < s.dsK8.size()) {
-                dsK8.resize(dsK.size()); dsV8.resize(dsK.size());
-                drop_buf(dsK8[l]); drop_buf(dsV8[l]);
-                dsK8[l] = s.dsK8[l]; dsV8[l] = s.dsV8[l];
-            }
         }
         if (bDsFrnn && !s.frnn.empty()) memcpy(bDsFrnn.contents, s.frnn.data(), s.frnn.size() * 4);
         memcpy(frnnPos, s.frnnPos, sizeof(frnnPos));
@@ -1861,7 +2072,12 @@ void EngineImpl::restore_stash(SavedSession && s) {
     ngLast.clear();
     ngLast6.clear();
     ngIndexed = 0;
-    ensure_kv_scratch(kvCap);
+    if (targetLen > kvCap) {
+        ensure_kv(targetLen, false);
+    } else {
+        ensure_kv_scratch(kvCap);
+    }
+    rebuild_kv8((int) seq.size());
     // Restore the SWA rings immediately from the newest full checkpoint
     restore_checkpoint((int) seq.size(), false);
     if (opt.verbose) fprintf(stderr, "engine: restored stashed session (%zu tokens)\n", seq.size());
@@ -1888,34 +2104,46 @@ void EngineImpl::ensure_kv_scratch(int cap) {
     }
 }
 
-void EngineImpl::ensure_kv(int upto) {
+void EngineImpl::ensure_kv(int upto, bool copyKv8) {
     if (upto <= kvCap) return;
+    // Grow in powers of 2 up to 16K, then 8K steps up to 64K and 16K steps beyond 64K
+    // (avoids doubling 64K -> 128K when a 70K session only needs 80K, saving ~40% KV RAM).
+    const int need = upto + 256;   // slack: attention reads whole key tiles
     int cap = std::max(kvCap, 1024);
-    while (cap < upto + 256) cap *= 2;   // slack: attention reads whole key tiles
+    while (cap < need) {
+        if (cap < 16384) cap *= 2;
+        else if (cap < 65536) cap += 8192;
+        else cap += 16384;
+    }
     const size_t DKV = hp.NKV * hp.DH;
+    const size_t rowB8 = hp.NKV * 2 + DKV;
+    const bool growKv8 = opt.kv8 && cap > kv8Cap;
     flush(true);
+    struct CopyJob { void * dst; const void * src; size_t n; };
+    std::vector<CopyJob> jobs;
+    std::vector<id<MTLBuffer>> oldBufs;
+    jobs.reserve(48); oldBufs.reserve(48);
+    const size_t oldBytes = (size_t) kvCap * DKV * 2;
+    const size_t oldBytes8 = (size_t) kvCap * rowB8;
     for (size_t v = 0; v < visits.size(); ++v) {
         if (layers[visits[v].layer].swa) continue;
         id<MTLBuffer> k = new_buf((size_t) cap * DKV * 2, true), vv = new_buf((size_t) cap * DKV * 2, true);
-        if (kvCap > 0) {
-            memcpy(k.contents, kvK[v].contents, (size_t) kvCap * DKV * 2);
-            memcpy(vv.contents, kvV[v].contents, (size_t) kvCap * DKV * 2);
+        if (kvCap > 0 && kvK[v]) {
+            jobs.push_back({k.contents, kvK[v].contents, oldBytes});
+            jobs.push_back({vv.contents, kvV[v].contents, oldBytes});
+            oldBufs.push_back(kvK[v]); oldBufs.push_back(kvV[v]);
         }
-        drop_buf(kvK[v]);
-        drop_buf(kvV[v]);
         kvK[v] = k;
         kvV[v] = vv;
-        if (opt.kv8) {
-            const size_t rowB = hp.NKV * 2 + DKV;
+        if (growKv8) {
             kvK8.resize(visits.size());
             kvV8.resize(visits.size());
-            id<MTLBuffer> k8 = new_buf((size_t) cap * rowB, true), v8 = new_buf((size_t) cap * rowB, true);
-            if (kvCap > 0) {
-                memcpy(k8.contents, kvK8[v].contents, (size_t) kvCap * rowB);
-                memcpy(v8.contents, kvV8[v].contents, (size_t) kvCap * rowB);
+            id<MTLBuffer> k8 = new_buf((size_t) cap * rowB8, true), v8 = new_buf((size_t) cap * rowB8, true);
+            if (copyKv8 && kvCap > 0 && kvK8[v]) {
+                jobs.push_back({k8.contents, kvK8[v].contents, oldBytes8});
+                jobs.push_back({v8.contents, kvV8[v].contents, oldBytes8});
             }
-            drop_buf(kvK8[v]);
-            drop_buf(kvV8[v]);
+            if (kvK8[v]) { oldBufs.push_back(kvK8[v]); oldBufs.push_back(kvV8[v]); }
             kvK8[v] = k8;
             kvV8[v] = v8;
         }
@@ -1924,29 +2152,34 @@ void EngineImpl::ensure_kv(int upto) {
         // the draft model's context caches grow with the target's
         id<MTLBuffer> dk = new_buf((size_t) cap * DKV * 2, true), dv = new_buf((size_t) cap * DKV * 2, true);
         if (kvCap > 0 && dsK[l]) {
-            memcpy(dk.contents, dsK[l].contents, (size_t) kvCap * DKV * 2);
-            memcpy(dv.contents, dsV[l].contents, (size_t) kvCap * DKV * 2);
+            jobs.push_back({dk.contents, dsK[l].contents, oldBytes});
+            jobs.push_back({dv.contents, dsV[l].contents, oldBytes});
+            oldBufs.push_back(dsK[l]); oldBufs.push_back(dsV[l]);
         }
-        drop_buf(dsK[l]);
-        drop_buf(dsV[l]);
         dsK[l] = dk;
         dsV[l] = dv;
-        if (opt.kv8 && !dsSwa[l]) {
-            const size_t rowB = hp.NKV * 2 + DKV;
+        if (growKv8 && !dsSwa[l]) {
             dsK8.resize(dsK.size());
             dsV8.resize(dsK.size());
-            id<MTLBuffer> dk8 = new_buf((size_t) cap * rowB, true), dv8 = new_buf((size_t) cap * rowB, true);
-            if (kvCap > 0 && dsK8[l]) {
-                memcpy(dk8.contents, dsK8[l].contents, (size_t) kvCap * rowB);
-                memcpy(dv8.contents, dsV8[l].contents, (size_t) kvCap * rowB);
+            id<MTLBuffer> dk8 = new_buf((size_t) cap * rowB8, true), dv8 = new_buf((size_t) cap * rowB8, true);
+            if (copyKv8 && kvCap > 0 && dsK8[l]) {
+                jobs.push_back({dk8.contents, dsK8[l].contents, oldBytes8});
+                jobs.push_back({dv8.contents, dsV8[l].contents, oldBytes8});
             }
-            drop_buf(dsK8[l]);
-            drop_buf(dsV8[l]);
+            if (dsK8[l]) { oldBufs.push_back(dsK8[l]); oldBufs.push_back(dsV8[l]); }
             dsK8[l] = dk8;
             dsV8[l] = dv8;
         }
     }
+    if (!jobs.empty()) {
+        auto * jp = jobs.data();
+        dispatch_apply(jobs.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            memcpy(jp[i].dst, jp[i].src, jp[i].n);
+        });
+    }
+    for (auto & b : oldBufs) drop_buf(b);
     kvCap = cap;
+    if (growKv8) kv8Cap = cap;
     ensure_kv_scratch(cap);
 }
 
@@ -3457,66 +3690,115 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     settle();
     dsEmaAcc = 1.5f; dsSkipLeft = 0; dsBackoff = 0; dsLastFromModel = false;
     tm = EngineTimings{};
-    size_t common = 0;
-    while (common < seq.size() && common < tokens.size() && seq[common] == tokens[common]) ++common;
-    // Check stashed sessions whenever the active session doesn't already cover the full prompt
-    // (including partial system-prompt overlaps from coding sub-agents / tool summarizers).
-    if (!stash.empty()) {
-        size_t activeUsable = 0;
-        if (common == tokens.size()) {
-            for (const auto & ck : ckpts) {
-                if ((ck.full || light_valid(ck.pos)) && ck.pos == (int) common && !ck.logits.empty()) { activeUsable = common; break; }
+    struct MatchInfo {
+        size_t common = 0;
+        size_t usable = 0;
+        int ckIdx = -1;
+        bool exactLogits = false;
+        bool beyond = false;   // session has checkpoints strictly past `usable` (live diverged branch)
+    };
+    auto eval_match = [&](const std::vector<int32_t> & sq, const std::vector<Checkpoint> & cks, bool allowLight) -> MatchInfo {
+        MatchInfo m;
+        while (m.common < sq.size() && m.common < tokens.size() && sq[m.common] == tokens[m.common]) ++m.common;
+        if (m.common == tokens.size()) {
+            for (int i = (int) cks.size() - 1; i >= 0; --i) {
+                const auto & ck = cks[i];
+                if (ck.pos == (int) m.common && !ck.logits.empty() && (ck.full || (allowLight && light_valid(ck.pos)))) {
+                    m.usable = m.common;
+                    m.ckIdx = i;
+                    m.exactLogits = true;
+                    break;
+                }
             }
         }
-        if (activeUsable == 0 && common > 0) {
-            const int lim = (int) std::min(common, tokens.size() - 1);
-            for (const auto & ck : ckpts) {
-                if ((ck.full || light_valid(ck.pos)) && ck.pos <= lim && (size_t) ck.pos > activeUsable) activeUsable = (size_t) ck.pos;
+        if (m.ckIdx < 0 && m.common > 0) {
+            const int lim = (int) std::min(m.common, tokens.size() - 1);
+            for (int i = (int) cks.size() - 1; i >= 0; --i) {
+                const auto & ck = cks[i];
+                if (ck.pos <= lim && (ck.full || (allowLight && light_valid(ck.pos)))) {
+                    m.usable = (size_t) ck.pos;
+                    m.ckIdx = i;
+                    break;
+                }
             }
         }
-        if (activeUsable < tokens.size()) {
-            size_t bestIdx = stash.size(), bestUsable = activeUsable;
-            for (size_t i = 0; i < stash.size(); ++i) {
-                size_t c = 0;
-                const auto & sq = stash[i].seq;
-                while (c < sq.size() && c < tokens.size() && sq[c] == tokens[c]) ++c;
-                if (c <= bestUsable) continue;
-                size_t usable = 0;
-                if (c == tokens.size()) {
-                    for (const auto & ck : stash[i].ckpts) {
-                        if (ck.full && ck.pos == (int) c && !ck.logits.empty()) { usable = c; break; }
-                    }
-                }
-                if (usable == 0) {
-                    const int lim = (int) std::min(c, tokens.size() - 1);
-                    for (const auto & ck : stash[i].ckpts) {
-                        if (ck.full && ck.pos <= lim && (size_t) ck.pos > usable) usable = (size_t) ck.pos;
-                    }
-                }
-                if (usable > bestUsable) { bestUsable = usable; bestIdx = i; }
+        if (m.ckIdx >= 0) {
+            for (const auto & ck : cks) {
+                if (ck.promptEnd && ck.pos > (int) m.usable) { m.beyond = true; break; }
             }
-            if (bestIdx < stash.size()) {
-                SavedSession chosen = std::move(stash[bestIdx]);
-                stash.erase(stash.begin() + bestIdx);
-                if (!seq.empty()) stash_current();
-                restore_stash(std::move(chosen));
-                common = 0;
-                while (common < seq.size() && common < tokens.size() && seq[common] == tokens[common]) ++common;
-            }
+        }
+        return m;
+    };
+
+    MatchInfo act = eval_match(seq, ckpts, true);
+    size_t bestCommon = std::min(act.common, tokens.size() - 1);
+
+    // Check stashed sessions for a better prefix match (and track the longest shared prefix across all sessions
+    // so we can automatically pin a checkpoint at shared system-prompt / repo-context boundaries).
+    size_t bestIdx = stash.size();
+    MatchInfo bestSt;
+    for (size_t i = 0; i < stash.size(); ++i) {
+        MatchInfo st = eval_match(stash[i].seq, stash[i].ckpts, false);
+        bestCommon = std::max(bestCommon, std::min(st.common, tokens.size() - 1));
+        const size_t curBest = bestIdx < stash.size() ? bestSt.usable : act.usable;
+        const bool curExact = bestIdx < stash.size() ? bestSt.exactLogits : act.exactLogits;
+        if (st.usable > curBest || (st.usable == curBest && st.exactLogits && !curExact)) {
+            bestIdx = i;
+            bestSt = st;
         }
     }
+
+    if (bestIdx < stash.size()) {
+        SavedSession chosen = std::move(stash[bestIdx]);
+        stash.erase(stash.begin() + bestIdx);
+        if (!seq.empty()) stash_current();
+        if (bestSt.beyond) {
+            // Non-destructive fork: preserve `chosen` in stash while cloning its shared prefix [0..usable)
+            fork_from_stash(chosen, (int) bestSt.usable, (int) tokens.size(), bestSt.exactLogits);
+            stash_insert(std::move(chosen));
+            if (bestSt.exactLogits && seq.size() == tokens.size()) {
+                tm.prompt_cached = (int) seq.size();
+                tm.prompt_ms = (now_s() - t0) * 1e3;
+                return true;
+            }
+        } else {
+            restore_stash(std::move(chosen), (int) tokens.size());
+        }
+        act = eval_match(seq, ckpts, true);
+    }
+
+    const size_t common = act.common;
     // the same prompt again (regenerate): the prompt-end checkpoint carries its logits
-    if (common == tokens.size() && restore_checkpoint((int) common, true)) {
-        tm.prompt_cached = (int) common;
-        tm.prompt_ms = (now_s() - t0) * 1e3;
-        return true;
+    if (common == tokens.size() && act.exactLogits) {
+        if (act.beyond && active_stash_bytes() <= maxStashBytes) {
+            upgrade_checkpoint_to_full(act.ckIdx);
+            ckpts[act.ckIdx].pinned = true;
+            if (stash_current()) {
+                fork_from_stash(stash.back(), (int) common, (int) tokens.size(), true);
+                tm.prompt_cached = (int) common;
+                tm.prompt_ms = (now_s() - t0) * 1e3;
+                return true;
+            }
+        }
+        if (restore_checkpoint((int) common, true)) {
+            tm.prompt_cached = (int) common;
+            tm.prompt_ms = (now_s() - t0) * 1e3;
+            return true;
+        }
     }
     // otherwise at least the last prompt token must be evaluated to produce logits
     const size_t keep = std::min(common, tokens.size() - 1);
     if (keep < seq.size()) {
         const double tr = now_s();
-        if (keep == 0) {
+        if (act.usable == 0) {
             stash_current();
+        } else if (act.beyond && active_stash_bytes() <= maxStashBytes) {
+            // Active session has diverged prompts beyond `usable`: stash it intact and fork the shared prefix
+            upgrade_checkpoint_to_full(act.ckIdx);
+            ckpts[act.ckIdx].pinned = true;
+            if (stash_current()) {
+                fork_from_stash(stash.back(), (int) act.usable, (int) tokens.size(), false);
+            }
         } else if (!restore_checkpoint((int) keep)) {
             stash_current();
         }
@@ -3526,18 +3808,25 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     const size_t start = seq.size();
     const int total = (int) (tokens.size() - start);
     tm.prompt_cached = (int) start;
+    // If this prompt shares a substantial un-checkpointed prefix (>= 512 tok) with an existing session
+    // and has a real diverged suffix (>= 64 tok), split prefill at `bestCommon` to pin a full checkpoint
+    // there so subsequent parallel subagents sharing the same prefix get a 100% prefix cache hit.
+    const int splitPos = (bestCommon > start && bestCommon - start >= 512 && tokens.size() - bestCommon >= 64)
+                       ? (int) bestCommon : 0;
     // Pre-size full-attention & DSpark KV caches once for the whole prompt (avoids 8K->16K->32K->64K reallocs)
     if (total > 0) ensure_kv((int) tokens.size());
     int done = 0;
     while (done < total) {
-        const int left = total - done;
+        const int curPos = (int) seq.size();
+        int chunk = total - done;
+        if (splitPos > 0 && curPos < splitPos) chunk = std::min(chunk, splitPos - curPos);
         // short prompt tails (<= 8 tokens, no images): use forward_mini (1 KV read) when allocated,
         // otherwise single-token decode
-        bool noImg = left <= MINI_MAX;
-        for (int i = 0; i < left && noImg; ++i) noImg = !is_image_token(tokens[start + done + i]);
-        const bool viaMini = noImg && left >= 2 && bLogitsM != nil;
+        bool noImg = chunk <= MINI_MAX;
+        for (int i = 0; i < chunk && noImg; ++i) noImg = !is_image_token(tokens[start + done + i]);
+        const bool viaMini = noImg && chunk >= 2 && bLogitsM != nil;
         const bool viaDecode = noImg && !viaMini;
-        const int n = viaMini ? left : (viaDecode ? 1 : std::min(NB_, left));
+        const int n = viaMini ? chunk : (viaDecode ? 1 : std::min(NB_, chunk));
         const bool last = done + n == total;
         const double tb = now_s();
         if (viaMini) {
@@ -3558,6 +3847,8 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         const double tc = now_s();
         if (last) {
             save_checkpoint(true, true);
+        } else if (splitPos > 0 && (int) seq.size() == splitPos) {
+            save_checkpoint(true, false, true);
         } else if (!viaDecode && !viaMini) {
             save_checkpoint((int) seq.size() - lastFullPos >= 8192, false);
         }

@@ -62,6 +62,10 @@ public:
     // Append one token to the sequence and evaluate it; logits() then predicts the following token.
     virtual void append(int32_t token) = 0;
 
+    // Save a full checkpoint with next-token logits at the current sequence end so the session can be
+    // stashed (e.g. when yielding to a queued request) and resumed via set_prompt() with zero re-eval.
+    virtual void checkpoint() {}
+
     // n_vocab() floats, valid until the next set_prompt()/append()/reset().
     virtual const float * logits() = 0;
 

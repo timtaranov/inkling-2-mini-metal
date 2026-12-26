@@ -12,7 +12,9 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <list>
 #include <csignal>
@@ -160,12 +162,94 @@ struct LoadedImage {
     uint64_t h1 = 0, h2 = 0;         // hash of the image file
 };
 
+// Fair FIFO turnstile for the single-sequence engine with cooperative time-sliced yielding:
+// a long generation can yield to the back of the queue so waiting short tool-call turns run without
+// stalling for minutes, then resume seamlessly from a logits checkpoint.
+struct EngineQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<uint64_t> q;   // front() owns the engine
+    uint64_t next_id = 1;
+
+    uint64_t acquire(const std::function<bool()> & cancelled) {
+        std::unique_lock<std::mutex> lk(mu);
+        const uint64_t id = next_id++;
+        q.push_back(id);
+        while (q.front() != id) {
+            if (cancelled()) {
+                auto it = std::find(q.begin(), q.end(), id);
+                if (it != q.end()) q.erase(it);
+                cv.notify_all();
+                return 0;
+            }
+            cv.wait_for(lk, std::chrono::milliseconds(50));
+        }
+        if (cancelled()) {
+            q.pop_front();
+            cv.notify_all();
+            return 0;
+        }
+        return id;
+    }
+
+    bool has_waiters() {
+        std::lock_guard<std::mutex> lk(mu);
+        return q.size() > 1;
+    }
+
+    bool yield_turn(uint64_t id, const std::function<bool()> & cancelled) {
+        std::unique_lock<std::mutex> lk(mu);
+        if (q.size() <= 1) return true;
+        if (!q.empty() && q.front() == id) q.pop_front();
+        q.push_back(id);
+        cv.notify_all();
+        while (q.front() != id) {
+            if (cancelled()) {
+                auto it = std::find(q.begin(), q.end(), id);
+                if (it != q.end()) q.erase(it);
+                cv.notify_all();
+                return false;
+            }
+            cv.wait_for(lk, std::chrono::milliseconds(50));
+        }
+        if (cancelled()) {
+            q.pop_front();
+            cv.notify_all();
+            return false;
+        }
+        return true;
+    }
+
+    void release(uint64_t id) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!q.empty() && q.front() == id) {
+            q.pop_front();
+        } else {
+            auto it = std::find(q.begin(), q.end(), id);
+            if (it != q.end()) q.erase(it);
+        }
+        cv.notify_all();
+    }
+};
+
+struct EngineTurn {
+    EngineQueue & queue;
+    uint64_t id = 0;
+    EngineTurn(EngineQueue & q, const std::function<bool()> & cancelled) : queue(q), id(q.acquire(cancelled)) {}
+    ~EngineTurn() { if (id) queue.release(id); }
+    explicit operator bool() const { return id != 0; }
+    bool yield(const std::function<bool()> & cancelled) {
+        if (!queue.yield_turn(id, cancelled)) { id = 0; return false; }
+        return true;
+    }
+};
+
 struct Context {
     Engine & engine;
     Tokenizer & tok;
     ServerOptions opt;
     SamplerParams default_sampling;
-    std::timed_mutex engine_mutex;   // the engine holds one sequence: requests run one at a time
+    EngineQueue engine_queue;        // fair FIFO access + cooperative time-sliced yielding
     int n_vocab;
     int max_ctx;
     int32_t eos;
@@ -220,15 +304,9 @@ GenStats generate(Context & ctx, const GenParams & gp, const CancelFn & cancelle
     GenStats st;
     st.n_prompt = (int) gp.prompt.size();
 
-    // wait in line for the engine, giving up if the client goes away meanwhile
-    std::unique_lock<std::timed_mutex> lock(ctx.engine_mutex, std::defer_lock);
-    while (!lock.try_lock_for(std::chrono::milliseconds(50))) {
-        if (cancelled()) {
-            st.cancelled = true;
-            return st;
-        }
-    }
-    if (cancelled()) {
+    // wait in FIFO line for the engine, giving up if the client goes away meanwhile
+    EngineTurn turn(ctx.engine_queue, cancelled);
+    if (!turn) {
         st.cancelled = true;
         return st;
     }
@@ -244,7 +322,14 @@ GenStats generate(Context & ctx, const GenParams & gp, const CancelFn & cancelle
         return st;
     }
 
-    const auto t_start = Clock::now();
+    // Track full sequence (prompt + generated) so we can yield mid-generation and resume with 0 re-eval
+    std::vector<int32_t> cur_seq = gp.prompt;
+    constexpr int kSliceMinTokens = 512;
+    constexpr double kSliceMinMs = 6000.0;
+    int slice_tok = 0;
+    double gen_active_ms = 0.0;
+    auto slice_start = Clock::now();
+
     Sampler sampler(gp.sampling, ctx.n_vocab);
     ChatOutputParser parser(ctx.tok, gp.parse_tools);
     StopFilter stop(gp.stop);
@@ -297,6 +382,7 @@ GenStats generate(Context & ctx, const GenParams & gp, const CancelFn & cancelle
             break;
         }
         st.n_gen++;
+        slice_tok++;
         if (gp.top_logprobs >= 0) {
             float lp = 0;
             sampler.top_logprobs(logits, gp.top_logprobs, top, id, &lp);
@@ -321,8 +407,44 @@ GenStats generate(Context & ctx, const GenParams & gp, const CancelFn & cancelle
             break;
         }
         engine.append(id);
+        cur_seq.push_back(id);
+
+        if (ctx.opt.verbose && st.n_gen % 1024 == 0) {
+            const double cur_ms = gen_active_ms + std::chrono::duration<double, std::milli>(Clock::now() - slice_start).count();
+            fprintf(stderr, "server: generating... %d tokens (%.1f tok/s)\n", st.n_gen, cur_ms > 0 ? st.n_gen * 1000.0 / cur_ms : 0.0);
+        }
+
+        // Cooperative time-sliced preemption: after >= 256 tokens and >= 3s in this slice, yield to any
+        // queued request so a long final response never blocks waiting subagent tool calls for minutes.
+        if (slice_tok >= kSliceMinTokens && ctx.engine_queue.has_waiters()) {
+            const double slice_ms = std::chrono::duration<double, std::milli>(Clock::now() - slice_start).count();
+            if (slice_ms >= kSliceMinMs) {
+                gen_active_ms += slice_ms;
+                engine.checkpoint();
+                if (ctx.opt.verbose) {
+                    fprintf(stderr, "server: yielding after %d generated tokens (%zu tok total) for queued request\n",
+                            st.n_gen, cur_seq.size());
+                }
+                if (!turn.yield(cancelled)) {
+                    st.cancelled = true;
+                    break;
+                }
+                if (!engine.set_prompt(cur_seq, [&](int, int) { return !cancelled(); })) {
+                    st.cancelled = true;
+                    break;
+                }
+                if (ctx.opt.verbose) {
+                    const EngineTimings rtm = engine.timings();
+                    fprintf(stderr, "server: resumed at %zu tok (cached %d, re-eval %d in %.1f ms)\n",
+                            cur_seq.size(), rtm.prompt_cached, rtm.prompt_tokens, rtm.prompt_ms);
+                }
+                slice_tok = 0;
+                slice_start = Clock::now();
+            }
+        }
     }
 
+    gen_active_ms += std::chrono::duration<double, std::milli>(Clock::now() - slice_start).count();
     if (!st.cancelled && !stop_hit) {
         // flush an unterminated message / held-back text
         delta.clear();
@@ -336,7 +458,7 @@ GenStats generate(Context & ctx, const GenParams & gp, const CancelFn & cancelle
         if (!send()) st.cancelled = true;
     }
     if (gp.chat && parser.n_tool_calls() > 0 && std::strcmp(st.finish, "stop") == 0) st.finish = "tool_calls";
-    st.gen_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+    st.gen_ms = gen_active_ms;
     return st;
 }
 
@@ -552,7 +674,7 @@ std::shared_ptr<LoadedImage> load_image(Context & ctx, const ojson & part) {
     if (emb.dim != ctx.engine.n_embd()) throw std::runtime_error("the image encoder does not match this model");
     if (ctx.next_image_id >= Engine::kMaxImages) {
         // out of ids: start over with an empty engine (requests that are waiting with images fail)
-        std::lock_guard<std::timed_mutex> el(ctx.engine_mutex);
+        EngineTurn el(ctx.engine_queue, []() { return false; });
         ctx.engine.reset();
         for (auto & im : ctx.images) ctx.engine.drop_image(im->id);
         ctx.images.clear();
