@@ -10,6 +10,7 @@
 //   each visit has its own KV cache and convolution state.  5 of 6 blocks use sliding-window attention.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <mach/mach.h>
 
 #include "engine.h"
 #include "gguf.h"
@@ -477,10 +478,19 @@ public:
     void drop_image(int image) override;
     int max_ctx() const override { return opt.max_ctx; }
     bool set_prompt(const std::vector<int32_t> & tokens, const std::function<bool(int, int)> & progress) override;
+    void set_prompt_split_hint(int pos) override { promptSplitHint = pos > 0 ? pos : 0; }
     void append(int32_t token) override;
-    void checkpoint() override;
     void mark_finish(bool stop) override { activeFinishedStop = stop; }
     void expire_stash() override;
+    int max_slots() const override { return maxBatchSlots; }
+    int acquire_slot(const std::vector<int32_t> & tokens) override;
+    void select_slot(int slot) override;
+    void settle_slot(int slot) override;
+    void release_slot(int slot, bool finished_stop) override;
+    void step_batch(const int * slots, const int32_t * tokens, int n) override;
+    const float * batch_logits(int batch_idx) override {
+        return (const float *) bLogitsM.contents + (size_t) batch_idx * hp.vocabPadded;
+    }
     const float * logits() override {
         return specN ? (const float *) bLogitsM.contents + (size_t) specRow * hp.vocabPadded : (const float *) bLogits.contents;
     }
@@ -488,6 +498,8 @@ public:
     const std::vector<int32_t> & tokens() const override { return seq; }
     void reset() override;
     EngineTimings timings() const override { return tm; }
+    EngineMemoryStats memory_stats() const override;
+    int slot_ctx_used(int slot) const override;
 
 private:
     // ---- setup
@@ -495,7 +507,7 @@ private:
     void build_library();
     void load_weights(const GGUF & g);
     void alloc_state();
-    id<MTLBuffer> new_buf(size_t bytes, bool touch = false);
+    id<MTLBuffer> new_buf(size_t bytes, bool touch = false) __attribute__((ns_returns_retained));
     id<MTLComputePipelineState> pipe(const char * name);
     // specialised pipeline: function constants {S, Q, MODE, NJ}
     id<MTLComputePipelineState> pipe_fc(const char * name, uint32_t S, uint32_t Q, uint32_t mode, uint32_t nj);
@@ -533,6 +545,8 @@ private:
     // ---- forward
     void ensure_kv(int upto, bool copyKv8 = true);
     void forward_batch(const int32_t * toks, int N, int pos0, bool wantLogits);
+    void forward_slots_batch(const int * sids, const int32_t * toks, int Bn);
+    void ds_inject_slots(const int * sids, const int * pos, int Bn);
     void decode_token(int32_t tok, int pos);
     void control(int N, const LayerW & L, int c, B x, B msg, size_t normOff, B outH, bool wantF32);
     void control_i8(int N, const LayerW & L, int c, B x, B msg, size_t normOff, B dstQ, B dstS, bool wantF32);
@@ -697,13 +711,50 @@ private:
         bool finishedStop = false;   // true when session ended with finish=stop (evict first, own TTL)
         double lastUsed = 0.0;       // monotonic timestamp when stashed / last touched
     };
+    struct Slot {
+        bool allocated = false;
+        bool inUse = false;
+        bool finishedStop = false;
+        double lastUsed = 0.0;
+        int kvCap = 0, kv8Cap = 0;
+        std::vector<id<MTLBuffer>> kvK, kvV, kvK8, kvV8;
+        std::vector<id<MTLBuffer>> dsK, dsV, dsK8, dsV8;
+        id<MTLBuffer> convSt[2];
+        int convCur = 0;
+        id<MTLBuffer> bDsFrnn;
+        int frnnPos[FR_SLOTS];
+        int frnnCur = 0;
+        std::vector<int32_t> seq;
+        std::vector<Checkpoint> ckpts;
+        int hiWater = 0, lastFullPos = 0;
+        int specPos = 0, specN = 0, specRow = 0;
+        int32_t specTok[MINI_MAX] = {0};
+        bool convPending = false;
+        std::unordered_map<uint64_t, NgRing> ngLast, ngLast6;
+        int ngIndexed = 0;
+        float dsEmaAcc = 1.5f;
+        int dsSkipLeft = 0, dsBackoff = 0;
+        bool dsLastFromModel = false;
+    };
+    std::vector<Slot> batchSlots;
+    int maxBatchSlots = 8;
+    int activeSlot = 0;
+    int promptSplitHint = 0;
+    int ckptMax = 6;
+    size_t weightGpuBytes = 0;
     static const size_t MAX_STASH = 8;
     size_t maxStashBytes = 6ull << 30;   // set by stash_budget()
     double stashTtlS = 300.0;            // idle TTL for unfinished / tool_calls stashed sessions (5 min; 0 = none)
-    double stashStopTtlS = 300.0;        // the same for completed (finish=stop) ones: also a chat waiting for its user
+    double stashStopTtlS = 120.0;        // shorter TTL for completed (finish=stop) subagents/slots (2 min; 0 = none)
     bool activeFinishedStop = false;     // set by mark_finish() at end of request
     static size_t stash_budget(const EngineOptions & opt);
     std::vector<SavedSession> stash;
+    void save_active_to_slot(int s);
+    void load_active_from_slot(int s);
+    void alloc_slot_buffers(int s);
+    void free_slot_buffers(int s);
+    void ensure_kv_slot(Slot & sl, int upto);
+    bool fork_from_slot(const Slot & src, int maxPos, int targetLen, bool needLogits = false);
     void stash_drop(SavedSession & s);
     void stash_clear();
     bool stash_insert(SavedSession && s);
@@ -718,7 +769,8 @@ private:
     // scratch
     id<MTLBuffer> bTok, bCur, bPrelude, bBankOut, bNB, bMixed, bMsgs, bXin, bXff32, bGateIn, bG64, bGF, bP, bQh, bRc, bO, bAO;
     id<MTLBuffer> bDX, bDMsg, bDMixed, bDGate, bDG, bDXp, bDQ, bDO, bDRoute, bDA, bDPart, bPart[2];
-    int partCap = 0;   // chunks per head the partial buffers can hold
+    int partCap = 0;    // chunks per head per slot in bPart[0]
+    int partCap1 = 0;   // chunks per head per slot in bPart[1]
     std::vector<id<MTLBuffer>> kvK8, kvV8;   // --kv8: 8-bit copies of the full-attention caches (per visit)
     id<MTLBuffer> bRLog, bIds, bRW, bPairTok, bRowOfPair, bRowScale, bTiles, bChunkHist, bActiveExps, bIndirect, bXg, bH, bA, bOe, bY, bLogits;
     int ctrlSlices = 3;
@@ -1618,10 +1670,10 @@ void EngineImpl::alloc_state() {
         bDsXS = new_buf((size_t) MINI_MAX * (4 * D / 32) * 4 + 4096, true);
     }
     bLogits = new_buf((size_t) hp.vocabPadded * 4, true);
-    if (opt.draft > 0) {
-        if (dsOn) ds_alloc();
+    if (dsOn) ds_alloc();
+    if (opt.draft > 0 || maxBatchSlots > 1) {
         bLogitsM = new_buf((size_t) MINI_MAX * hp.vocabPadded * 4, true);
-        bConvVar = new_buf((size_t) MINI_MAX * visits.size() * (hp.NCONV - 1) * CH * 4, true);
+        if (opt.draft > 0) bConvVar = new_buf((size_t) MINI_MAX * visits.size() * (hp.NCONV - 1) * CH * 4, true);
         bMRoute = new_buf((size_t) MINI_MAX * 3 * hp.NUSED * 4, true);
         bMA = new_buf((size_t) MINI_MAX * hp.NUSED * FF * 4, true);
         bMPart = new_buf((size_t) MINI_MAX * hp.NUSED * D * 4, true);
@@ -1634,12 +1686,352 @@ void EngineImpl::alloc_state() {
     bDGate = new_buf(3 * 2 * D * 4, true);
     bDG = new_buf(3 * hp.gateRank * 4, true);
     bDXp = new_buf(3 * D * 4, true);
-    bDQ = new_buf(DQ * 4, true);
-    bDO = new_buf(DQ * 4, true);
+    bDQ = new_buf((size_t) MINI_MAX * DQ * 4, true);
+    bDO = new_buf((size_t) MINI_MAX * DQ * 4, true);
     bDRoute = new_buf(3 * hp.NUSED * 4, true);
     bDA = new_buf(hp.NUSED * FF * 4, true);
     bDPart = new_buf(hp.NUSED * D * 4, true);
+    batchSlots.assign((size_t) maxBatchSlots, Slot{});
+    batchSlots[0].allocated = true;
+    activeSlot = 0;
     reset();
+}
+
+void EngineImpl::save_active_to_slot(int s) {
+    Slot & sl = batchSlots[s];
+    sl.allocated = true;
+    sl.finishedStop = activeFinishedStop;
+    sl.kvCap = kvCap; sl.kv8Cap = kv8Cap;
+    sl.kvK = std::move(kvK); sl.kvV = std::move(kvV);
+    sl.kvK8 = std::move(kvK8); sl.kvV8 = std::move(kvV8);
+    sl.dsK = std::move(dsK); sl.dsV = std::move(dsV);
+    sl.dsK8 = std::move(dsK8); sl.dsV8 = std::move(dsV8);
+    sl.convSt[0] = convSt[0]; sl.convSt[1] = convSt[1];
+    sl.convCur = convCur;
+    sl.bDsFrnn = bDsFrnn;
+    memcpy(sl.frnnPos, frnnPos, sizeof(frnnPos));
+    sl.frnnCur = frnnCur;
+    sl.seq = std::move(seq);
+    sl.ckpts = std::move(ckpts);
+    sl.hiWater = hiWater; sl.lastFullPos = lastFullPos;
+    sl.specPos = specPos; sl.specN = specN; sl.specRow = specRow;
+    memcpy(sl.specTok, specTok, sizeof(specTok));
+    sl.convPending = convPending;
+    sl.ngLast = std::move(ngLast); sl.ngLast6 = std::move(ngLast6);
+    sl.ngIndexed = ngIndexed;
+    sl.dsEmaAcc = dsEmaAcc; sl.dsSkipLeft = dsSkipLeft; sl.dsBackoff = dsBackoff; sl.dsLastFromModel = dsLastFromModel;
+}
+
+void EngineImpl::load_active_from_slot(int s) {
+    Slot & sl = batchSlots[s];
+    activeFinishedStop = sl.finishedStop;
+    kvCap = sl.kvCap; kv8Cap = sl.kv8Cap;
+    kvK = std::move(sl.kvK); kvV = std::move(sl.kvV);
+    kvK8 = std::move(sl.kvK8); kvV8 = std::move(sl.kvV8);
+    dsK = std::move(sl.dsK); dsV = std::move(sl.dsV);
+    dsK8 = std::move(sl.dsK8); dsV8 = std::move(sl.dsV8);
+    convSt[0] = sl.convSt[0]; convSt[1] = sl.convSt[1];
+    convCur = sl.convCur;
+    bDsFrnn = sl.bDsFrnn;
+    memcpy(frnnPos, sl.frnnPos, sizeof(frnnPos));
+    frnnCur = sl.frnnCur;
+    seq = std::move(sl.seq);
+    ckpts = std::move(sl.ckpts);
+    hiWater = sl.hiWater; lastFullPos = sl.lastFullPos;
+    specPos = sl.specPos; specN = sl.specN; specRow = sl.specRow;
+    memcpy(specTok, sl.specTok, sizeof(specTok));
+    convPending = sl.convPending;
+    ngLast = std::move(sl.ngLast); ngLast6 = std::move(sl.ngLast6);
+    ngIndexed = sl.ngIndexed;
+    dsEmaAcc = sl.dsEmaAcc; dsSkipLeft = sl.dsSkipLeft; dsBackoff = sl.dsBackoff; dsLastFromModel = sl.dsLastFromModel;
+}
+
+void EngineImpl::alloc_slot_buffers(int s) {
+    @autoreleasepool {
+        Slot & sl = batchSlots[s];
+        if (sl.allocated) return;
+        const size_t DKV = hp.NKV * hp.DH;
+        sl.kvK.assign(visits.size(), nil);
+        sl.kvV.assign(visits.size(), nil);
+        sl.kvK8.assign(visits.size(), nil);
+        sl.kvV8.assign(visits.size(), nil);
+        for (size_t v = 0; v < visits.size(); ++v) {
+            if (layers[visits[v].layer].swa) {
+                sl.kvK[v] = new_buf((size_t) swaCap * DKV * 2, true);
+                sl.kvV[v] = new_buf((size_t) swaCap * DKV * 2, true);
+            }
+        }
+        sl.convSt[0] = new_buf(visits.size() * (hp.NCONV - 1) * CH * 4, true);
+        sl.convSt[1] = new_buf(visits.size() * (hp.NCONV - 1) * CH * 4, true);
+        sl.convCur = 0;
+        if (dsOn) {
+            sl.dsK.assign(dsL.size(), nil);
+            sl.dsV.assign(dsL.size(), nil);
+            sl.dsK8.assign(dsL.size(), nil);
+            sl.dsV8.assign(dsL.size(), nil);
+            sl.bDsFrnn = new_buf((size_t) FR_SLOTS * hp.D * 4, true);
+        }
+        for (int i = 0; i < FR_SLOTS; ++i) sl.frnnPos[i] = -1;
+        sl.frnnCur = 0;
+        sl.kvCap = 0; sl.kv8Cap = 0;
+        sl.hiWater = 0; sl.lastFullPos = 0;
+        sl.specPos = 0; sl.specN = 0; sl.specRow = 0; sl.convPending = false;
+        sl.ngIndexed = 0;
+        sl.dsEmaAcc = 1.5f; sl.dsSkipLeft = 0; sl.dsBackoff = 0; sl.dsLastFromModel = false;
+        sl.allocated = true;
+        rset_commit();
+    }
+}
+
+void EngineImpl::free_slot_buffers(int s) {
+    @autoreleasepool {
+        if (s <= 0 || s >= maxBatchSlots) return;
+        if (activeSlot == s) select_slot(0);
+        Slot & sl = batchSlots[s];
+        if (!sl.allocated) return;
+        flush(true);
+        for (auto & b : sl.kvK) { if (b) drop_buf(b); }
+        for (auto & b : sl.kvV) { if (b) drop_buf(b); }
+        for (auto & b : sl.kvK8) { if (b) drop_buf(b); }
+        for (auto & b : sl.kvV8) { if (b) drop_buf(b); }
+        for (auto & b : sl.dsK) { if (b) drop_buf(b); }
+        for (auto & b : sl.dsV) { if (b) drop_buf(b); }
+        for (auto & b : sl.dsK8) { if (b) drop_buf(b); }
+        for (auto & b : sl.dsV8) { if (b) drop_buf(b); }
+        if (sl.convSt[0]) { drop_buf(sl.convSt[0]); sl.convSt[0] = nil; }
+        if (sl.convSt[1]) { drop_buf(sl.convSt[1]); sl.convSt[1] = nil; }
+        if (sl.bDsFrnn) { drop_buf(sl.bDsFrnn); sl.bDsFrnn = nil; }
+        sl.kvK.clear(); sl.kvV.clear(); sl.kvK8.clear(); sl.kvV8.clear();
+        sl.dsK.clear(); sl.dsV.clear(); sl.dsK8.clear(); sl.dsV8.clear();
+        sl.seq.clear(); sl.ckpts.clear(); sl.ngLast.clear(); sl.ngLast6.clear();
+        sl.kvCap = 0; sl.kv8Cap = 0; sl.convCur = 0; sl.hiWater = 0; sl.lastFullPos = 0;
+        sl.specPos = 0; sl.specN = 0; sl.specRow = 0; sl.convPending = false;
+        sl.ngIndexed = 0; sl.frnnCur = 0;
+        for (int i = 0; i < FR_SLOTS; ++i) sl.frnnPos[i] = -1;
+        sl.inUse = false; sl.finishedStop = false; sl.lastUsed = 0.0; sl.allocated = false;
+        rset_commit();
+    }
+}
+
+void EngineImpl::select_slot(int slot) {
+    if (slot < 0 || slot >= maxBatchSlots || slot == activeSlot) return;
+    @autoreleasepool {
+        flush(true);
+        settle();
+        save_active_to_slot(activeSlot);
+        if (!batchSlots[slot].allocated) alloc_slot_buffers(slot);
+        load_active_from_slot(slot);
+        activeSlot = slot;
+    }
+}
+
+void EngineImpl::settle_slot(int slot) {
+    @autoreleasepool {
+        select_slot(slot);
+        settle();
+    }
+}
+
+void EngineImpl::release_slot(int slot, bool finished_stop) {
+    if (slot < 0 || slot >= maxBatchSlots) return;
+    @autoreleasepool {
+        select_slot(slot);
+        settle();
+        // On finish=stop, immediately trim redundant intermediate full SWA checkpoints (~160 MB each)
+        // while keeping pinned prefix boundaries, latest promptEnd, one pre-tail full checkpoint, and latest.
+        if (finished_stop) {
+            int nFull = 0, lastFullIdx = -1, lastPromptEndIdx = -1, prevFullIdx = -1;
+            for (int i = 0; i < (int) ckpts.size(); ++i) {
+                if (!ckpts[i].full) continue;
+                ++nFull;
+                lastFullIdx = i;
+                if (ckpts[i].promptEnd) lastPromptEndIdx = i;
+            }
+            if (nFull > 3) {
+                const int tailRef = lastPromptEndIdx >= 0 ? lastPromptEndIdx : lastFullIdx;
+                for (int i = tailRef - 1; i >= 0; --i) {
+                    if (ckpts[i].full) { prevFullIdx = i; break; }
+                }
+                std::vector<Checkpoint> kept;
+                for (int i = 0; i < (int) ckpts.size(); ++i) {
+                    if (!ckpts[i].full || i == lastFullIdx || i == lastPromptEndIdx || i == prevFullIdx || ckpts[i].pinned) {
+                        kept.push_back(std::move(ckpts[i]));
+                    }
+                }
+                ckpts.swap(kept);
+            }
+        }
+        activeFinishedStop = finished_stop;
+        batchSlots[slot].inUse = false;
+        batchSlots[slot].finishedStop = finished_stop;
+        batchSlots[slot].lastUsed = now_s();
+    }
+}
+
+int EngineImpl::acquire_slot(const std::vector<int32_t> & tokens) {
+    int result = 0;
+    @autoreleasepool {
+        expire_stash();
+        auto eval_usable = [&](const std::vector<int32_t> & sq, const std::vector<Checkpoint> & cks, int hw, bool & beyond, bool & exact) -> size_t {
+            beyond = false; exact = false;
+            size_t cm = 0;
+            while (cm < sq.size() && cm < tokens.size() && sq[cm] == tokens[cm]) ++cm;
+            auto lv = [&](int pos) { return hw - (pos - (hp.window - 1)) <= (int) swaCap; };
+            size_t usable = 0;
+            int ckIdx = -1;
+            if (cm == tokens.size()) {
+                for (int i = (int) cks.size() - 1; i >= 0; --i) {
+                    if (cks[i].pos == (int) cm && !cks[i].logits.empty() && (cks[i].full || lv(cks[i].pos))) {
+                        usable = cm; ckIdx = i; exact = true; break;
+                    }
+                }
+            }
+            if (ckIdx < 0 && cm > 0) {
+                const int lim = (int) std::min(cm, tokens.size() - 1);
+                for (int i = (int) cks.size() - 1; i >= 0; --i) {
+                    if (cks[i].pos <= lim && (cks[i].full || lv(cks[i].pos))) {
+                        usable = (size_t) cks[i].pos; ckIdx = i; break;
+                    }
+                }
+            }
+            if (ckIdx >= 0) {
+                for (const auto & ck : cks) {
+                    if (ck.promptEnd && ck.pos > (int) usable) { beyond = true; break; }
+                }
+            }
+            return usable;
+        };
+
+        // 1. Prefer an idle slot that directly continues this conversation (!beyond) for zero-copy 0 ms reuse
+        int bestMatch = -1;
+        size_t bestUsable = 0;
+        bool bestExact = false;
+        for (int s = 0; s < maxBatchSlots; ++s) {
+            if (batchSlots[s].inUse) continue;
+            const bool isAct = (s == activeSlot);
+            if (!isAct && !batchSlots[s].allocated) continue;
+            const auto & sq = isAct ? seq : batchSlots[s].seq;
+            const auto & cks = isAct ? ckpts : batchSlots[s].ckpts;
+            const int hw = isAct ? hiWater : batchSlots[s].hiWater;
+            if (sq.empty()) continue;
+            bool bey = false, ex = false;
+            const size_t u = eval_usable(sq, cks, hw, bey, ex);
+            if (u > 0 && !bey && (u > bestUsable || (u == bestUsable && ex && !bestExact))) {
+                bestMatch = s; bestUsable = u; bestExact = ex;
+            }
+        }
+        if (bestMatch >= 0) {
+            batchSlots[bestMatch].inUse = true;
+            batchSlots[bestMatch].lastUsed = now_s();
+            select_slot(bestMatch);
+            result = bestMatch;
+        } else {
+            // 2. Pick an idle empty allocated slot, or an unallocated slot
+            int emptyAlloc = -1, unalloc = -1;
+            for (int s = 0; s < maxBatchSlots; ++s) {
+                if (batchSlots[s].inUse) continue;
+                const bool isAct = (s == activeSlot);
+                if (!isAct && !batchSlots[s].allocated) { if (unalloc < 0) unalloc = s; continue; }
+                const auto & sq = isAct ? seq : batchSlots[s].seq;
+                if (sq.empty() && emptyAlloc < 0) emptyAlloc = s;
+            }
+            int picked = emptyAlloc >= 0 ? emptyAlloc : unalloc;
+
+            // 3. Otherwise evict an idle cached slot to stash (finish=stop first, then oldest LRU)
+            if (picked < 0) {
+                double oldestStop = 1e30, oldestAny = 1e30;
+                int vStop = -1, vAny = -1;
+                for (int s = 0; s < maxBatchSlots; ++s) {
+                    if (batchSlots[s].inUse) continue;
+                    const bool fin = (s == activeSlot) ? activeFinishedStop : batchSlots[s].finishedStop;
+                    const double ts = batchSlots[s].lastUsed;
+                    if (fin && ts < oldestStop) { oldestStop = ts; vStop = s; }
+                    if (ts < oldestAny) { oldestAny = ts; vAny = s; }
+                }
+                picked = vStop >= 0 ? vStop : vAny;
+                if (picked < 0) throw std::runtime_error("engine: no free batch slot available");
+                select_slot(picked);
+                stash_current();
+            }
+
+            batchSlots[picked].inUse = true;
+            batchSlots[picked].lastUsed = now_s();
+            select_slot(picked);
+            result = picked;
+        }
+    }
+    return result;
+}
+
+int EngineImpl::slot_ctx_used(int slot) const {
+    if (slot < 0 || slot >= maxBatchSlots) return 0;
+    if (slot == activeSlot) return (int) seq.size();
+    return batchSlots[slot].allocated ? (int) batchSlots[slot].seq.size() : 0;
+}
+
+EngineMemoryStats EngineImpl::memory_stats() const {
+    EngineMemoryStats st;
+    @autoreleasepool {
+        st.gpu_bytes = (size_t) [dev currentAllocatedSize];
+        st.total_ram_bytes = (size_t) [NSProcessInfo processInfo].physicalMemory;
+        {
+            task_vm_info_data_t vm{};
+            mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &vm, &count) == KERN_SUCCESS) {
+                st.process_bytes = (size_t) vm.phys_footprint;
+            }
+        }
+        {
+            vm_statistics64_data_t vms{};
+            mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+            if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vms, &count) == KERN_SUCCESS) {
+                vm_size_t ps = 0;
+                host_page_size(mach_host_self(), &ps);
+                st.avail_ram_bytes = (size_t) (vms.free_count + vms.inactive_count + vms.speculative_count) * (size_t) ps;
+            }
+        }
+        st.model_bytes = weightGpuBytes;
+        auto add_buf = [](id<MTLBuffer> b) -> size_t { return b ? (size_t) b.length : 0; };
+        auto sum_vec = [&](const std::vector<id<MTLBuffer>> & vec) -> size_t {
+            size_t tot = 0;
+            for (const auto & b : vec) tot += add_buf(b);
+            return tot;
+        };
+        auto ck_bytes = [](const std::vector<Checkpoint> & cks) -> size_t {
+            size_t tot = 0;
+            for (const Checkpoint & c : cks) tot += c.swa.size() + c.conv.size() * 4 + c.logits.size() * 4;
+            return tot;
+        };
+        for (int s = 0; s < maxBatchSlots; ++s) {
+            const bool isAct = (s == activeSlot);
+            if (!isAct && !batchSlots[s].allocated) continue;
+            ++st.alloc_slots;
+            if (batchSlots[s].inUse) ++st.active_slots;
+            if (isAct) {
+                st.total_ctx_tokens += (int) seq.size();
+                st.ckpt_bytes += ck_bytes(ckpts);
+                st.kv_bytes += sum_vec(kvK) + sum_vec(kvV) + sum_vec(kvK8) + sum_vec(kvV8)
+                             + sum_vec(dsK) + sum_vec(dsV) + sum_vec(dsK8) + sum_vec(dsV8)
+                             + add_buf(convSt[0]) + add_buf(convSt[1]) + add_buf(bDsFrnn);
+            } else {
+                const Slot & sl = batchSlots[s];
+                st.total_ctx_tokens += (int) sl.seq.size();
+                st.ckpt_bytes += ck_bytes(sl.ckpts);
+                st.kv_bytes += sum_vec(sl.kvK) + sum_vec(sl.kvV) + sum_vec(sl.kvK8) + sum_vec(sl.kvV8)
+                             + sum_vec(sl.dsK) + sum_vec(sl.dsV) + sum_vec(sl.dsK8) + sum_vec(sl.dsV8)
+                             + add_buf(sl.convSt[0]) + add_buf(sl.convSt[1]) + add_buf(sl.bDsFrnn);
+            }
+        }
+        st.stash_count = (int) stash.size();
+        size_t stashGpuBytes = 0;
+        for (const SavedSession & e : stash) {
+            st.stash_bytes += e.bytes;
+            stashGpuBytes += sum_vec(e.kvK) + sum_vec(e.kvV) + sum_vec(e.dsK) + sum_vec(e.dsV);
+        }
+        const size_t accounted = st.model_bytes + st.kv_bytes + stashGpuBytes;
+        st.working_bytes = st.gpu_bytes > accounted ? (st.gpu_bytes - accounted) : 0;
+    }
+    return st;
 }
 
 void EngineImpl::save_checkpoint(bool full, bool promptEnd, bool pinned, bool saveLogits) {
@@ -1681,15 +2073,15 @@ void EngineImpl::save_checkpoint(bool full, bool promptEnd, bool pinned, bool sa
     }
     ckpts.push_back(std::move(c));
     std::sort(ckpts.begin(), ckpts.end(), [](const Checkpoint & a, const Checkpoint & b) { return a.pos < b.pos; });
-    // bound memory: at most 64 light and 12 full checkpoints; drop the oldest positions first, but keep
+    // bound memory: at most 64 light and ckptMax full checkpoints; drop the oldest positions first, but keep
     // the newest prompt-end checkpoints
     auto count = [&](bool f) { int n = 0; for (auto & k : ckpts) n += k.full == f; return n; };
     while (count(false) > 64) {
         for (size_t i = 0; i < ckpts.size(); ++i) if (!ckpts[i].full) { ckpts.erase(ckpts.begin() + i); break; }
     }
-    while (count(true) > 12) {
+    while (count(true) > ckptMax) {
         size_t victim = ckpts.size();
-        // Prefer evicting non-pinned, non-promptEnd checkpoints first (e.g. older mid-generation yield checkpoints)
+        // Prefer evicting non-pinned, non-promptEnd checkpoints first
         for (size_t i = 0; i < ckpts.size(); ++i) {
             if (ckpts[i].full && !ckpts[i].pinned && !ckpts[i].promptEnd) { victim = i; break; }
         }
@@ -1704,18 +2096,6 @@ void EngineImpl::save_checkpoint(bool full, bool promptEnd, bool pinned, bool sa
         if (victim < ckpts.size()) ckpts.erase(ckpts.begin() + victim);
         else break;
     }
-}
-
-void EngineImpl::checkpoint() {
-    if (seq.empty()) return;
-    flush(true);
-    if (specN) {
-        memcpy(bLogits.contents, (const float *) bLogitsM.contents + (size_t) specRow * hp.vocabPadded, (size_t) hp.vocab * 4);
-    }
-    settle();
-    // promptEnd = false (so <think>-stripped next turns don't mistake a yield point for a diverged branch),
-    // saveLogits = true (so resuming this exact sequence via set_prompt() evaluates 0 tokens).
-    save_checkpoint(true, false, false, true);
 }
 
 // restore the newest usable checkpoint at or below maxPos; false if there is none
@@ -1771,9 +2151,16 @@ void EngineImpl::reset_active() {
 }
 
 void EngineImpl::reset() {
-    flush(true);
-    stash_clear();
-    reset_active();
+    @autoreleasepool {
+        flush(true);
+        select_slot(0);
+        for (int s = 1; s < maxBatchSlots; ++s) free_slot_buffers(s);
+        batchSlots[0].inUse = false;
+        batchSlots[0].finishedStop = false;
+        batchSlots[0].lastUsed = 0.0;
+        stash_clear();
+        reset_active();
+    }
 }
 
 // Memory for conversations set aside (FP16 KV + checkpoints only; --kv8 is regenerated on GPU on restore,
@@ -1800,7 +2187,6 @@ void EngineImpl::stash_clear() {
 }
 
 void EngineImpl::expire_stash() {
-    if (stash.empty()) return;
     @autoreleasepool {
         const double now = now_s();
         bool dropped = false;
@@ -1816,6 +2202,62 @@ void EngineImpl::expire_stash() {
                 dropped = true;
             } else {
                 ++i;
+            }
+        }
+        // Reclaim idle GPU slots once they exceed their idle TTL (even while other slots are active).
+        // Slot 0 keeps its fixed SWA rings / conv state but drops its full-attention KV, DSpark KV, and checkpoints;
+        // Slots 1..N-1 free all GPU buffers including their 1.28 GB SWA rings.
+        for (int s = 0; s < maxBatchSlots; ++s) {
+            if (batchSlots[s].inUse || !batchSlots[s].allocated) continue;
+            const bool isAct = (s == activeSlot);
+            const bool fin = isAct ? activeFinishedStop : batchSlots[s].finishedStop;
+            const double ttl = fin ? stashStopTtlS : stashTtlS;
+            const double age = now - batchSlots[s].lastUsed;
+            if (ttl <= 0 || batchSlots[s].lastUsed <= 0.0 || age < ttl) continue;
+            const size_t nTok = isAct ? seq.size() : batchSlots[s].seq.size();
+            const int cap = isAct ? kvCap : batchSlots[s].kvCap;
+            if (s == 0) {
+                if (nTok == 0 && cap == 0) { batchSlots[0].lastUsed = 0.0; continue; }
+                if (opt.verbose) fprintf(stderr, "engine: freed idle GPU slot 0 KV (%zu tokens, idle %.0fs, %s)\n",
+                                         nTok, age, fin ? "finish=stop" : "ttl");
+                flush(true);
+                auto drop_full_kv = [&](std::vector<id<MTLBuffer>> & kK, std::vector<id<MTLBuffer>> & kV,
+                                        std::vector<id<MTLBuffer>> & kK8, std::vector<id<MTLBuffer>> & kV8,
+                                        std::vector<id<MTLBuffer>> & dK, std::vector<id<MTLBuffer>> & dV,
+                                        std::vector<id<MTLBuffer>> & dK8, std::vector<id<MTLBuffer>> & dV8) {
+                    for (size_t v = 0; v < visits.size(); ++v) {
+                        if (layers[visits[v].layer].swa) continue;
+                        if (v < kK.size() && kK[v]) { drop_buf(kK[v]); kK[v] = nil; }
+                        if (v < kV.size() && kV[v]) { drop_buf(kV[v]); kV[v] = nil; }
+                        if (v < kK8.size() && kK8[v]) { drop_buf(kK8[v]); kK8[v] = nil; }
+                        if (v < kV8.size() && kV8[v]) { drop_buf(kV8[v]); kV8[v] = nil; }
+                    }
+                    for (auto & b : dK) { if (b) { drop_buf(b); b = nil; } }
+                    for (auto & b : dV) { if (b) { drop_buf(b); b = nil; } }
+                    for (auto & b : dK8) { if (b) { drop_buf(b); b = nil; } }
+                    for (auto & b : dV8) { if (b) { drop_buf(b); b = nil; } }
+                };
+                if (isAct) {
+                    reset_active();
+                    drop_full_kv(kvK, kvV, kvK8, kvV8, dsK, dsV, dsK8, dsV8);
+                    kvCap = 0; kv8Cap = 0;
+                } else {
+                    Slot & sl = batchSlots[0];
+                    sl.seq.clear(); sl.ckpts.clear(); sl.ngLast.clear(); sl.ngLast6.clear();
+                    sl.hiWater = 0; sl.lastFullPos = 0; sl.specN = 0; sl.convPending = false;
+                    sl.ngIndexed = 0; sl.finishedStop = false; sl.convCur = 0;
+                    memset(sl.convSt[0].contents, 0, sl.convSt[0].length);
+                    memset(sl.convSt[1].contents, 0, sl.convSt[1].length);
+                    for (int i = 0; i < FR_SLOTS; ++i) sl.frnnPos[i] = -1;
+                    drop_full_kv(sl.kvK, sl.kvV, sl.kvK8, sl.kvV8, sl.dsK, sl.dsV, sl.dsK8, sl.dsV8);
+                    sl.kvCap = 0; sl.kv8Cap = 0;
+                }
+                batchSlots[0].lastUsed = 0.0;
+                dropped = true;
+            } else {
+                if (opt.verbose) fprintf(stderr, "engine: freed idle GPU slot %d (%zu tokens, idle %.0fs, %s)\n",
+                                         s, nTok, age, fin ? "finish=stop" : "ttl");
+                free_slot_buffers(s);
             }
         }
         if (dropped) rset_commit();
@@ -2003,12 +2445,106 @@ bool EngineImpl::stash_current() {
             dsK[l] = nil; dsV[l] = nil;
         }
     }
-    // Note: active --kv8 buffers (kvK8/kvV8/dsK8/dsV8, capacity kv8Cap) stay allocated and are reused
-    // in-place by the next active session (zero extra RAM, avoids ~100-150 ms VM alloc/fault on swaps).
+    // Drop per-slot --kv8 copies when stashing so stashes stay compact (FP16 only; rebuilt on restore).
+    for (auto & b : kvK8) { if (b) { drop_buf(b); b = nil; } }
+    for (auto & b : kvV8) { if (b) { drop_buf(b); b = nil; } }
+    for (auto & b : dsK8) { if (b) { drop_buf(b); b = nil; } }
+    for (auto & b : dsV8) { if (b) { drop_buf(b); b = nil; } }
+    kv8Cap = 0;
     for (const auto & c : s.ckpts) s.bytes += c.swa.size() + c.conv.size() * 4 + c.logits.size() * 4;
     kvCap = 0;
     reset_active();
     return stash_insert(std::move(s));
+}
+
+bool EngineImpl::fork_from_slot(const Slot & src, int maxPos, int targetLen, bool needLogits) {
+    const double t0 = now_s();
+    int best = -1;
+    for (int i = (int) src.ckpts.size() - 1; i >= 0; --i) {
+        const Checkpoint & c = src.ckpts[i];
+        if (!c.full || c.pos > maxPos) continue;
+        if (needLogits && (c.pos != maxPos || c.logits.empty())) break;
+        best = i;
+        break;
+    }
+    if (best < 0) return false;
+    const int pos = src.ckpts[best].pos;
+    flush(true);
+    for (size_t v = 0; v < visits.size(); ++v) {
+        if (layers[visits[v].layer].swa) continue;
+        if (v < kvK.size() && kvK[v]) { drop_buf(kvK[v]); kvK[v] = nil; }
+        if (v < kvV.size() && kvV[v]) { drop_buf(kvV[v]); kvV[v] = nil; }
+        if (v < kvK8.size() && kvK8[v]) { drop_buf(kvK8[v]); kvK8[v] = nil; }
+        if (v < kvV8.size() && kvV8[v]) { drop_buf(kvV8[v]); kvV8[v] = nil; }
+    }
+    if (dsOn) {
+        for (size_t l = 0; l < dsK.size(); ++l) {
+            if (dsK[l]) { drop_buf(dsK[l]); dsK[l] = nil; }
+            if (dsV[l]) { drop_buf(dsV[l]); dsV[l] = nil; }
+        }
+        for (size_t l = 0; l < dsK8.size(); ++l) {
+            if (dsK8[l]) { drop_buf(dsK8[l]); dsK8[l] = nil; }
+            if (dsV8[l]) { drop_buf(dsV8[l]); dsV8[l] = nil; }
+        }
+    }
+    kvCap = 0; kv8Cap = 0;
+    reset_active();
+    ensure_kv(std::max(targetLen, pos), false);
+
+    const size_t DKV = hp.NKV * hp.DH, rowB = DKV * 2, rowB8 = hp.NKV * 2 + DKV;
+    const size_t nBytes = (size_t) pos * rowB;
+    const size_t nBytes8 = (size_t) pos * rowB8;
+    const bool directKv8 = opt.kv8 && src.kv8Cap >= pos;
+    struct CopyJob { void * dst; const void * src; size_t n; };
+    std::vector<CopyJob> copies;
+    copies.reserve(64);
+    for (size_t v = 0; v < visits.size(); ++v) {
+        if (layers[visits[v].layer].swa) continue;
+        if (v < src.kvK.size() && src.kvK[v]) {
+            copies.push_back({kvK[v].contents, src.kvK[v].contents, nBytes});
+            copies.push_back({kvV[v].contents, src.kvV[v].contents, nBytes});
+            if (directKv8 && v < src.kvK8.size() && src.kvK8[v] && v < kvK8.size() && kvK8[v]) {
+                copies.push_back({kvK8[v].contents, src.kvK8[v].contents, nBytes8});
+                copies.push_back({kvV8[v].contents, src.kvV8[v].contents, nBytes8});
+            }
+        }
+    }
+    if (dsOn) {
+        for (size_t l = 0; l < dsK.size(); ++l) {
+            if (l < src.dsK.size() && src.dsK[l] && dsK[l]) {
+                copies.push_back({dsK[l].contents, src.dsK[l].contents, nBytes});
+                copies.push_back({dsV[l].contents, src.dsV[l].contents, nBytes});
+                if (directKv8 && !dsSwa[l] && l < src.dsK8.size() && src.dsK8[l] && l < dsK8.size() && dsK8[l]) {
+                    copies.push_back({dsK8[l].contents, src.dsK8[l].contents, nBytes8});
+                    copies.push_back({dsV8[l].contents, src.dsV8[l].contents, nBytes8});
+                }
+            }
+        }
+        if (bDsFrnn && src.bDsFrnn) {
+            memcpy(bDsFrnn.contents, src.bDsFrnn.contents, (size_t) FR_SLOTS * hp.D * 4);
+            for (int i = 0; i < FR_SLOTS; ++i) frnnPos[i] = (src.frnnPos[i] < pos) ? src.frnnPos[i] : -1;
+            frnnCur = src.frnnCur;
+        }
+    }
+    if (!copies.empty() && nBytes > 0) {
+        auto * cp = copies.data();
+        dispatch_apply(copies.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            memcpy(cp[i].dst, cp[i].src, cp[i].n);
+        });
+    }
+    if (opt.kv8 && !directKv8) rebuild_kv8(pos);
+    seq.assign(src.seq.begin(), src.seq.begin() + pos);
+    ckpts.clear();
+    for (int i = 0; i <= best; ++i) {
+        if (src.ckpts[i].full) ckpts.push_back(src.ckpts[i]);
+    }
+    lastFullPos = pos;
+    hiWater = pos + (int) swaCap + 1;
+    convCur = 0;
+    restore_checkpoint(pos, needLogits);
+    if (opt.verbose) fprintf(stderr, "engine: forked prefix (%d / %zu tokens) from GPU slot in %.1f ms\n",
+                             pos, src.seq.size(), (now_s() - t0) * 1e3);
+    return true;
 }
 
 bool EngineImpl::fork_from_stash(const SavedSession & s, int maxPos, int targetLen, bool needLogits) {
@@ -2128,14 +2664,18 @@ void EngineImpl::restore_stash(SavedSession && s, int targetLen) {
 
 void EngineImpl::ensure_kv_scratch(int cap) {
     if (cap <= 0) return;
-    const int needPart = std::max(cap, hp.window) / 32 + 1;
+    // Max d_attn chunks per slot: subChunks=1 for nk<2048 (<=64), 2 for nk<8192 (<=128), 4 for nk>=8192 (<=cap/128+1)
+    const int needPart = std::max(128, (std::max(cap, hp.window) + 127) / 128 + 2);
     if (needPart > partCap) {
         partCap = needPart;
-        const size_t psz = (size_t) hp.NH * partCap * (hp.DH + 4) * 4;
+        partCap1 = (partCap + 31) / 32 + 2;
+        const size_t nSlots = (size_t) std::max(1, maxBatchSlots);
+        const size_t psz0 = nSlots * (size_t) hp.NH * (size_t) partCap * (hp.DH + 4) * 4;
+        const size_t psz1 = nSlots * (size_t) hp.NH * (size_t) partCap1 * (hp.DH + 4) * 4;
         drop_buf(bPart[0]);
         drop_buf(bPart[1]);
-        bPart[0] = new_buf(psz, true);
-        bPart[1] = new_buf(psz, true);
+        bPart[0] = new_buf(psz0, true);
+        bPart[1] = new_buf(psz1, true);
     }
     if (opt.draft > 0) {
         const int needM = std::max(cap / MINI_CHUNK + 1, hp.window / attnC + 4) + 2;
@@ -2145,6 +2685,63 @@ void EngineImpl::ensure_kv_scratch(int cap) {
             bMAttn = new_buf((size_t) hp.NKV * mAttnChunks * attnQ * (hp.DH + 4) * 4, true);
         }
     }
+}
+
+void EngineImpl::ensure_kv_slot(Slot & sl, int upto) {
+    if (upto <= sl.kvCap) return;
+    const int need = upto + 256;
+    int cap = std::max(sl.kvCap, 1024);
+    while (cap < need) {
+        if (cap < 16384) cap *= 2;
+        else if (cap < 65536) cap += 8192;
+        else cap += 16384;
+    }
+    const size_t DKV = hp.NKV * hp.DH;
+    const size_t rowB8 = hp.NKV * 2 + DKV;
+    const bool growKv8 = opt.kv8 && cap > sl.kv8Cap;
+    const size_t oldBytes = (size_t) sl.kvCap * DKV * 2;
+    const size_t oldBytes8 = (size_t) sl.kvCap * rowB8;
+    flush(true);
+
+    // Grow one visit / DSpark layer at a time (alloc -> parallel copy -> drop old -> commit rset) so
+    // macOS immediately frees each layer's old buffers before allocating the next (~600 MB peak spike
+    // instead of ~7-8 GB at 100K+ context).
+    auto grow_pair = [&](__strong id<MTLBuffer> & bK, __strong id<MTLBuffer> & bV, size_t newB, size_t copyB) {
+        @autoreleasepool {
+            id<MTLBuffer> nK = new_buf(newB, true), nV = new_buf(newB, true);
+            id<MTLBuffer> oK = bK, oV = bV;
+            if (copyB > 0 && oK && oV) {
+                void * d0 = nK.contents, * d1 = nV.contents;
+                const void * s0 = oK.contents, * s1 = oV.contents;
+                dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                    memcpy(i ? d1 : d0, i ? s1 : s0, copyB);
+                });
+            }
+            bK = nK; bV = nV;
+            if (oK) drop_buf(oK);
+            if (oV) drop_buf(oV);
+            if (oK || oV) rset_commit();
+        }
+    };
+
+    if (sl.kvK.size() < visits.size()) { sl.kvK.resize(visits.size(), nil); sl.kvV.resize(visits.size(), nil); }
+    if (growKv8) { sl.kvK8.resize(visits.size(), nil); sl.kvV8.resize(visits.size(), nil); }
+    for (size_t v = 0; v < visits.size(); ++v) {
+        if (layers[visits[v].layer].swa) continue;
+        grow_pair(sl.kvK[v], sl.kvV[v], (size_t) cap * DKV * 2, sl.kvCap > 0 ? oldBytes : 0);
+        if (growKv8) grow_pair(sl.kvK8[v], sl.kvV8[v], (size_t) cap * rowB8, sl.kvCap > 0 ? oldBytes8 : 0);
+    }
+    if (dsOn) {
+        sl.dsK.resize(dsL.size(), nil); sl.dsV.resize(dsL.size(), nil);
+        if (growKv8) { sl.dsK8.resize(dsL.size(), nil); sl.dsV8.resize(dsL.size(), nil); }
+        for (size_t l = 0; l < dsL.size(); ++l) {
+            grow_pair(sl.dsK[l], sl.dsV[l], (size_t) cap * DKV * 2, sl.kvCap > 0 ? oldBytes : 0);
+            if (growKv8 && !dsSwa[l]) grow_pair(sl.dsK8[l], sl.dsV8[l], (size_t) cap * rowB8, sl.kvCap > 0 ? oldBytes8 : 0);
+        }
+    }
+    sl.kvCap = cap;
+    if (growKv8) sl.kv8Cap = cap;
+    rset_commit();
 }
 
 void EngineImpl::ensure_kv(int upto, bool copyKv8) {
@@ -2161,68 +2758,43 @@ void EngineImpl::ensure_kv(int upto, bool copyKv8) {
     const size_t DKV = hp.NKV * hp.DH;
     const size_t rowB8 = hp.NKV * 2 + DKV;
     const bool growKv8 = opt.kv8 && cap > kv8Cap;
-    flush(true);
-    struct CopyJob { void * dst; const void * src; size_t n; };
-    std::vector<CopyJob> jobs;
-    std::vector<id<MTLBuffer>> oldBufs;
-    jobs.reserve(48); oldBufs.reserve(48);
     const size_t oldBytes = (size_t) kvCap * DKV * 2;
     const size_t oldBytes8 = (size_t) kvCap * rowB8;
+    flush(true);
+
+    auto grow_pair = [&](__strong id<MTLBuffer> & bK, __strong id<MTLBuffer> & bV, size_t newB, size_t copyB) {
+        @autoreleasepool {
+            id<MTLBuffer> nK = new_buf(newB, true), nV = new_buf(newB, true);
+            id<MTLBuffer> oK = bK, oV = bV;
+            if (copyB > 0 && oK && oV) {
+                void * d0 = nK.contents, * d1 = nV.contents;
+                const void * s0 = oK.contents, * s1 = oV.contents;
+                dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                    memcpy(i ? d1 : d0, i ? s1 : s0, copyB);
+                });
+            }
+            bK = nK; bV = nV;
+            if (oK) drop_buf(oK);
+            if (oV) drop_buf(oV);
+            if (oK || oV) rset_commit();
+        }
+    };
+
+    if (growKv8) { kvK8.resize(visits.size(), nil); kvV8.resize(visits.size(), nil); }
     for (size_t v = 0; v < visits.size(); ++v) {
         if (layers[visits[v].layer].swa) continue;
-        id<MTLBuffer> k = new_buf((size_t) cap * DKV * 2, true), vv = new_buf((size_t) cap * DKV * 2, true);
-        if (kvCap > 0 && kvK[v]) {
-            jobs.push_back({k.contents, kvK[v].contents, oldBytes});
-            jobs.push_back({vv.contents, kvV[v].contents, oldBytes});
-            oldBufs.push_back(kvK[v]); oldBufs.push_back(kvV[v]);
-        }
-        kvK[v] = k;
-        kvV[v] = vv;
-        if (growKv8) {
-            kvK8.resize(visits.size());
-            kvV8.resize(visits.size());
-            id<MTLBuffer> k8 = new_buf((size_t) cap * rowB8, true), v8 = new_buf((size_t) cap * rowB8, true);
-            if (copyKv8 && kvCap > 0 && kvK8[v]) {
-                jobs.push_back({k8.contents, kvK8[v].contents, oldBytes8});
-                jobs.push_back({v8.contents, kvV8[v].contents, oldBytes8});
-            }
-            if (kvK8[v]) { oldBufs.push_back(kvK8[v]); oldBufs.push_back(kvV8[v]); }
-            kvK8[v] = k8;
-            kvV8[v] = v8;
-        }
+        grow_pair(kvK[v], kvV[v], (size_t) cap * DKV * 2, kvCap > 0 ? oldBytes : 0);
+        if (growKv8) grow_pair(kvK8[v], kvV8[v], (size_t) cap * rowB8, (copyKv8 && kvCap > 0) ? oldBytes8 : 0);
     }
+    if (growKv8 && !dsK.empty()) { dsK8.resize(dsK.size(), nil); dsV8.resize(dsK.size(), nil); }
     for (size_t l = 0; l < dsK.size(); ++l) {
         // the draft model's context caches grow with the target's
-        id<MTLBuffer> dk = new_buf((size_t) cap * DKV * 2, true), dv = new_buf((size_t) cap * DKV * 2, true);
-        if (kvCap > 0 && dsK[l]) {
-            jobs.push_back({dk.contents, dsK[l].contents, oldBytes});
-            jobs.push_back({dv.contents, dsV[l].contents, oldBytes});
-            oldBufs.push_back(dsK[l]); oldBufs.push_back(dsV[l]);
-        }
-        dsK[l] = dk;
-        dsV[l] = dv;
-        if (growKv8 && !dsSwa[l]) {
-            dsK8.resize(dsK.size());
-            dsV8.resize(dsK.size());
-            id<MTLBuffer> dk8 = new_buf((size_t) cap * rowB8, true), dv8 = new_buf((size_t) cap * rowB8, true);
-            if (copyKv8 && kvCap > 0 && dsK8[l]) {
-                jobs.push_back({dk8.contents, dsK8[l].contents, oldBytes8});
-                jobs.push_back({dv8.contents, dsV8[l].contents, oldBytes8});
-            }
-            if (dsK8[l]) { oldBufs.push_back(dsK8[l]); oldBufs.push_back(dsV8[l]); }
-            dsK8[l] = dk8;
-            dsV8[l] = dv8;
-        }
+        grow_pair(dsK[l], dsV[l], (size_t) cap * DKV * 2, kvCap > 0 ? oldBytes : 0);
+        if (growKv8 && !dsSwa[l]) grow_pair(dsK8[l], dsV8[l], (size_t) cap * rowB8, (copyKv8 && kvCap > 0) ? oldBytes8 : 0);
     }
-    if (!jobs.empty()) {
-        auto * jp = jobs.data();
-        dispatch_apply(jobs.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-            memcpy(jp[i].dst, jp[i].src, jp[i].n);
-        });
-    }
-    for (auto & b : oldBufs) drop_buf(b);
     kvCap = cap;
     if (growKv8) kv8Cap = cap;
+    rset_commit();
     ensure_kv_scratch(cap);
 }
 
@@ -2855,6 +3427,308 @@ void EngineImpl::forward_mini(const int32_t * toks, int N, int pos0) {
     prof("m_logits");
 }
 
+// Multi-slot continuous batched decode: Bn independent requests (sids[0..Bn-1], 2 <= Bn <= MINI_MAX),
+// each advancing by 1 token at its own sequence position pos[b].
+// Dense projections, loop controllers, MoE router/grouped experts, and vocab output head read weights
+// once for all Bn tokens; attention and short-conv updates run in parallel across all Bn slots.
+void EngineImpl::forward_slots_batch(const int * sids, const int32_t * toks, int Bn) {
+    const uint32_t D = hp.D, DQ = hp.NH * hp.DH, DKV = hp.NKV * hp.DH;
+    const size_t nbStride = (size_t) NB_ * D;
+    const size_t miniStride = (size_t) MINI_MAX * D;
+    int pos[MINI_MAX];
+    int maxCap = 0;
+    for (int b = 0; b < Bn; ++b) {
+        Slot & sl = batchSlots[sids[b]];
+        pos[b] = (int) sl.seq.size();
+        if (pos[b] >= opt.max_ctx) throw std::runtime_error("engine: context is full");
+        if (toks[b] < 0 || toks[b] >= hp.vocab) throw std::runtime_error("engine: step_batch() takes vocabulary tokens only");
+        ensure_kv_slot(sl, pos[b] + 1);
+        maxCap = std::max(maxCap, sl.kvCap);
+    }
+    ensure_kv_scratch(maxCap);
+    const size_t slotPart0 = (size_t) hp.NH * (size_t) partCap * (hp.DH + 4) * 4;
+    const size_t slotPart1 = (size_t) hp.NH * (size_t) partCap1 * (hp.DH + 4) * 4;
+
+    wantConcurrent = true;
+    memcpy(bTok.contents, toks, (size_t) Bn * 4);
+    if (profOn) { flush(true); profT = now_s(); }
+
+    const size_t TG = 768;
+    EmbedArgs ea{(uint32_t) Bn, hp.eps};
+    groups("m_embed", ea, {B(bTok), B(bEmb), B(bGlobalSmall, oTokNorm * 4), B(bCur)}, Bn, 1, TG);
+
+    std::vector<uint32_t> blocks;
+    const uint32_t bankSlot = 4;
+    const float invsStatic = 1.0f / sqrtf((float) hp.NCONV + 1.0f), invsDyn = 1.0f / sqrtf(2.0f * hp.NCONV + 1.0f);
+    const float qscale = 1.0f / sqrtf((float) D);
+    const uint32_t R = (uint32_t) hp.gateRank, perEl = R * 2 * D + 2 * D * R;
+    const uint32_t rbq = D + D / 16;
+
+    auto copy = [&](B src, B dst) {
+        CountArgs a{(uint32_t) (Bn * D), 1, 0, 0};
+        threads("d_copy", a, {src, dst}, (size_t) Bn * D, 1);
+    };
+    auto mix = [&](B curB, const std::vector<uint32_t> & slots, B queries, int nq, int mode, B normw, uint32_t wStride,
+                   B outH, B outF, bool wantF32, uint32_t outStride = 0) {
+        MixArgs a{};
+        a.N = Bn; a.nStates = (uint32_t) slots.size(); a.nq = nq; a.mode = mode;
+        a.slot0 = slots.size() > 0 ? slots[0] : 0; a.slot1 = slots.size() > 1 ? slots[1] : 0;
+        a.slot2 = slots.size() > 2 ? slots[2] : 0; a.slot3 = slots.size() > 3 ? slots[3] : 0;
+        a.nbStride = (uint32_t) miniStride; a.outStride = outStride ? outStride : (uint32_t) nbStride; a.wantF32 = wantF32;
+        a.eps = hp.eps; a.mixEps = 1e-6f; a.qscale = qscale; a.wStride = wStride;
+        groups("m_mix_norm", a, {curB, B(bNB), queries, normw, outH, outF}, Bn, 1, TG);
+    };
+    auto ctrl_nj = [&](const LayerW & L, uint32_t nj, uint32_t ctrlBase, B x, uint32_t xStride, B msg, uint32_t msgStride,
+                       uint32_t wOff0, uint32_t wOff1, uint32_t wOff2, B outH, uint32_t outStride, bool wantF32) {
+        MCtrlArgs a{(uint32_t) Bn, nj, R, ctrlBase, perEl, xStride, msgStride, outStride,
+                    wOff0, wOff1, wOff2, wantF32 ? 1u : 0u, 1e-6f, 0, 0, 0};
+        groups("m_ctrl_gate_in_nj", a, {x, msg, B(bGateIn)}, Bn, nj, TG);
+        fc[0] = fc[1] = fc[2] = 0; fc[3] = (uint32_t) Bn; fcOn = true;
+        groups("m_ctrl_down", a, {B(L.loopW), B(bGateIn), B(bG64)}, nj * R, 1, 128);
+        threads("m_ctrl_apply_nj", a, {B(L.loopW), B(bG64), x, msg, B(bGF)}, D, (size_t) Bn * nj);
+        a.eps = hp.eps;
+        groups("m_ctrl_norm_nj", a, {B(bGF), B(L.small), outH, B(bXff32)}, Bn, nj, TG);
+    };
+
+    for (size_t v = 0; v < visits.size(); ++v) {
+        const int il = visits[v].layer, pass = visits[v].pass;
+        const LayerW & L = layers[il];
+        const bool looped = L.loop && pass > 0;
+        const size_t stOff = v * (hp.NCONV - 1) * CH * 4;
+
+        if (L.loop && il == hp.loopStart) {
+            if (pass == 0) {
+                copy(B(bCur), B(bPrelude));
+            } else {
+                copy(B(bNB, 2 * miniStride * 4), B(bNB, bankSlot * miniStride * 4));
+                par();
+                copy(B(bCur), B(bBankOut));
+                copy(B(bPrelude), B(bCur));
+                blocks.assign(1, 0u);
+            }
+        }
+        const bool tapped = dsOn && ds_tap((int) v, Bn, B(bCur));
+        if (looped) {
+            if (tapped) par();
+            mix(B(bBankOut), {bankSlot}, B(L.small, L.oMsgQ * 4), 4, 2, B(L.small), 0, B(bXin), B(bMsgs), false, (uint32_t) miniStride);
+        }
+
+        // ---- attention inputs
+        bool sameInputs = true;
+        if (!L.hasAttnResQ) {
+            if (tapped || looped) par();
+            mix(B(bCur), {}, B(L.small), 1, 0, B(L.small, L.oNormQ * 4), 0, B(bXin), B(bXff32), false);
+        } else if (!looped) {
+            if (tapped) par();
+            mix(B(bCur), blocks, B(L.small, L.oAttnResQ * 4), L.swa ? 1 : 3, 1, B(L.small, L.oNormQ * 4), L.swa ? 0 : D,
+                B(bXin), B(bXff32), false);
+            sameInputs = L.swa;
+        } else {
+            par();
+            mix(B(bCur), blocks, B(L.small, L.oAttnResQ * 4), L.swa ? 1 : 3, 2, B(L.small), 0, B(bXin), B(bMixed), false, (uint32_t) miniStride);
+            ctrl_nj(L, 3, 0, B(bMixed), L.swa ? 0u : (uint32_t) miniStride, B(bMsgs), (uint32_t) miniStride,
+                    (uint32_t) L.oNormQ, (uint32_t) L.oNormK, (uint32_t) L.oNormV, B(bXin), (uint32_t) nbStride, false);
+            sameInputs = false;
+        }
+
+        // ---- shared attention projections across all Bn tokens
+        if (L.attnN4) {
+            if (sameInputs) {
+                mmv_n4(Bn, B(L.attnN4), 0, PW, D, B(bXin), D, B(bP), PW);
+            } else {
+                const uint32_t dyn = L.swa ? 0 : hp.NKV * hp.NCONV;
+                mmv_n4(Bn, B(L.attnN4), 0, kCol, D, B(bXin), D, B(bP), PW);
+                par();
+                mmv_n4(Bn, B(L.attnN4), kCol, DKV + dyn, D, B(bXin, nbStride * 2), D, B(bP, kCol * 4), PW);
+                par();
+                mmv_n4(Bn, B(L.attnN4), vCol, DKV + dyn, D, B(bXin, 2 * nbStride * 2), D, B(bP, vCol * 4), PW);
+            }
+        } else {
+            const bool q8 = L.attnQ8 != nil;
+            const char * kern = q8 ? "m_mv_q8_h" : "m_mv_h_h";
+            id<MTLBuffer> W = q8 ? L.attnQ8 : L.attn;
+            const size_t rowB = q8 ? rbq : (size_t) D * 2;
+            if (sameInputs) {
+                mmv(kern, Bn, B(W), PW, D, B(bXin), D, B(bP), PW);
+            } else {
+                const uint32_t dyn = L.swa ? 0 : hp.NKV * hp.NCONV;
+                mmv(kern, Bn, B(W), kCol, D, B(bXin), D, B(bP), PW);
+                par();
+                mmv(kern, Bn, B(W, (size_t) kCol * rowB), DKV + dyn, D, B(bXin, nbStride * 2), D, B(bP, kCol * 4), PW);
+                par();
+                mmv(kern, Bn, B(W, (size_t) vCol * rowB), DKV + dyn, D, B(bXin, 2 * nbStride * 2), D, B(bP, vCol * 4), PW);
+            }
+        }
+
+        // ---- per-slot Q/R/K/V prep + K/V conv state shift (all Bn slots in parallel)
+        const uint32_t slotMask = L.swa ? swaCap - 1 : 0xffffffffu;
+        for (int b = 0; b < Bn; ++b) {
+            Slot & sl = batchSlots[sids[b]];
+            const int p = pos[b];
+            DPrepArgs pp{};
+            pp.slot = (uint32_t) p & slotMask; pp.qCol = qCol; pp.rCol = rCol; pp.kCol = kCol; pp.vCol = vCol;
+            pp.kDynCol = kDynCol; pp.vDynCol = vDynCol; pp.useDyn = L.swa ? 0 : 1;
+            pp.qThr = hp.qkClip; pp.rThr = hp.relClip;
+            pp.tau = L.swa ? 1.0f : 1.0f + hp.logAlpha * logf(std::max(1.0f, (float) (p + 1) / hp.logFloor));
+            pp.eps = hp.eps; pp.invs = L.swa ? invsStatic : invsDyn; pp.stStride = CH;
+            if (b > 0) par();
+            groups("d_attn_prep", pp,
+                   {B(bP, (size_t) b * PW * 4), B(L.small, L.oQClip * 4), B(L.small, L.oRClip * 4),
+                    B(L.small, L.oKConv * 4), B(L.small, L.oVConv * 4),
+                    B(sl.convSt[sl.convCur], stOff), B(sl.convSt[1 - sl.convCur], stOff),
+                    B(bDQ, (size_t) b * DQ * 4), B(bRc, (size_t) b * hp.NH * hp.NREL * 4),
+                    B(sl.kvK[v]), B(sl.kvV[v])},
+                   2 * hp.NH + 2 * hp.NKV, 1, 32);
+        }
+        if (opt.kv8 && !L.swa) {
+            for (int b = 0; b < Bn; ++b) {
+                Slot & sl = batchSlots[sids[b]];
+                KV8Args ka{(uint32_t) pos[b], 1, 0, 0};
+                if (b > 0) par();
+                groups("k_kv_q8", ka, {B(sl.kvK[v]), B(sl.kvK8[v])}, hp.NKV, 1, 32);
+                par();
+                groups("k_kv_q8", ka, {B(sl.kvV[v]), B(sl.kvV8[v])}, hp.NKV, 1, 32);
+            }
+        }
+
+        // ---- per-slot attention over independent KV caches (all Bn slots in parallel)
+        uint32_t nCh[MINI_MAX];
+        int srcBuf[MINI_MAX];
+        for (int b = 0; b < Bn; ++b) {
+            Slot & sl = batchSlots[sids[b]];
+            const int p = pos[b];
+            const uint32_t lo = (L.swa && p >= hp.window) ? (uint32_t) (p - (hp.window - 1)) : 0;
+            const uint32_t nk = (uint32_t) p - lo + 1;
+            const uint32_t subChunks = nk >= 8192 ? 4u : (nk >= 2048 ? 2u : 1u);
+            const uint32_t n = (nk + subChunks * 32u - 1) / (subChunks * 32u);
+            nCh[b] = n;
+            srcBuf[b] = 0;
+            DAttnArgs aa{(uint32_t) p, lo, nk, slotMask, (uint32_t) hp.extent, 1.0f / sqrtf((float) hp.DH), n, subChunks};
+            if (b > 0) par();
+            if (opt.kv8 && !L.swa) {
+                groups("d_attn8", aa,
+                       {B(bDQ, (size_t) b * DQ * 4), B(bRc, (size_t) b * hp.NH * hp.NREL * 4),
+                        B(L.small, L.oRelBias * 4), B(sl.kvK8[v]), B(sl.kvV8[v]),
+                        B(bPart[0], (size_t) b * slotPart0)},
+                       n, hp.NKV, 32);
+            } else {
+                groups("d_attn", aa,
+                       {B(bDQ, (size_t) b * DQ * 4), B(bRc, (size_t) b * hp.NH * hp.NREL * 4),
+                        B(L.small, L.oRelBias * 4), B(sl.kvK[v]), B(sl.kvV[v]),
+                        B(bPart[0], (size_t) b * slotPart0)},
+                       n, hp.NKV, 32);
+            }
+        }
+        while (true) {
+            bool any = false;
+            for (int b = 0; b < Bn; ++b) {
+                if (nCh[b] <= 32) continue;
+                const uint32_t nOut = (nCh[b] + 31) / 32;
+                DMergeArgs ma{nCh[b], nOut, 0, sinkCol, gateCol, 0, 0, 0};
+                if (any) par();
+                const B inB = srcBuf[b] == 0 ? B(bPart[0], (size_t) b * slotPart0) : B(bPart[1], (size_t) b * slotPart1);
+                const B outB = srcBuf[b] == 0 ? B(bPart[1], (size_t) b * slotPart1) : B(bPart[0], (size_t) b * slotPart0);
+                groups("d_attn_merge", ma, {inB, outB, B(bP, (size_t) b * PW * 4), B(bDO, (size_t) b * DQ * 4)}, nOut, hp.NH, 32);
+                srcBuf[b] = 1 - srcBuf[b];
+                nCh[b] = nOut;
+                any = true;
+            }
+            if (!any) break;
+        }
+        for (int b = 0; b < Bn; ++b) {
+            DMergeArgs ma{nCh[b], 1, 1, sinkCol, gateCol, 0, 0, 0};
+            const B inB = srcBuf[b] == 0 ? B(bPart[0], (size_t) b * slotPart0) : B(bPart[1], (size_t) b * slotPart1);
+            if (b > 0) par();
+            groups("d_attn_merge_h", ma, {inB, B(bP, (size_t) b * PW * 4), B(bO, (size_t) b * DQ * 2)}, 1, hp.NH, 32);
+        }
+
+        // ---- shared wo across all Bn tokens
+        if (L.woN4) mmv_n4(Bn, B(L.woN4), 0, D, DQ, B(bO), DQ, B(bAO), D);
+        else if (L.woQ8) mmv("m_mv_q8_h", Bn, B(L.woQ8), D, DQ, B(bO), DQ, B(bAO), D);
+        else mmv("m_mv_h_h", Bn, B(L.wo), D, DQ, B(bO), DQ, B(bAO), D);
+
+        const bool blockStart = il % hp.blockSize == 0;
+        if (blockStart) {
+            par();
+            const uint32_t slot = (uint32_t) (il / hp.blockSize);
+            NormArgs na{(uint32_t) Bn, 1e-6f};
+            groups("m_norm_store", na, {B(bCur), B(bNB, slot * miniStride * 4)}, Bn, 1, TG);
+            blocks.push_back(slot);
+        }
+        for (int b = 0; b < Bn; ++b) {
+            Slot & sl = batchSlots[sids[b]];
+            DOutArgs oa{2 * DKV, blockStart ? 0u : 1u, invsStatic, CH};
+            if (b > 0) par();
+            threads("d_conv_res", oa,
+                    {B(bAO, (size_t) b * D * 4), B(L.small, L.oAConv * 4),
+                     B(sl.convSt[sl.convCur], stOff), B(sl.convSt[1 - sl.convCur], stOff),
+                     B(bCur, (size_t) b * D * 4)},
+                    D, 1);
+        }
+
+        // ---- shared MoE feed-forward across all Bn tokens
+        if (!looped) {
+            mix(B(bCur), blocks, B(L.small, L.oFfnResQ * 4), 1, 1, B(L.small, L.oFfnNorm * 4), 0, B(bXin), B(bXff32), true);
+        } else {
+            mix(B(bCur), blocks, B(L.small, L.oFfnResQ * 4), 1, 2, B(L.small), 0, B(bXin), B(bMixed), false, (uint32_t) miniStride);
+            ctrl_nj(L, 1, 3, B(bMixed), 0, B(bMsgs, 3 * miniStride * 4), (uint32_t) miniStride,
+                    (uint32_t) L.oFfnNorm, 0, 0, B(bXin), (uint32_t) nbStride, true);
+        }
+        moe_mini(Bn, L);
+        for (int b = 0; b < Bn; ++b) {
+            Slot & sl = batchSlots[sids[b]];
+            DOutArgs fa{2 * DKV + D, 1, invsStatic, CH};
+            if (b > 0) par();
+            threads("d_conv_res", fa,
+                    {B(bY, (size_t) b * D * 4), B(L.small, L.oFConv * 4),
+                     B(sl.convSt[sl.convCur], stOff), B(sl.convSt[1 - sl.convCur], stOff),
+                     B(bCur, (size_t) b * D * 4)},
+                    D, 1);
+        }
+        if (!profOn && commitEvery > 0 && (v + 1) % (size_t) commitEvery == 0 && v + 1 < visits.size()) commit_cb();
+    }
+
+    mix(B(bCur), blocks, B(bGlobalSmall, oOutResQ * 4), 1, 1, B(bGlobalSmall, oOutNorm * 4), 0, B(bXin), B(bXff32), dsOn);
+    if (dsOn) {
+        ds_tap((int) visits.size(), Bn, B(bXff32));
+        ds_inject_slots(sids, pos, Bn);
+        par();
+    }
+    if (bOutN4) mm4_tile(Bn, B(bOutN4), (uint32_t) hp.vocab, D, B(bXin), D, B(bLogitsM), (uint32_t) hp.vocabPadded, hp.softcap);
+    else if (bOutQ8) mm8_tile(Bn, B(bOutQ8), (uint32_t) hp.vocab, D, B(bXin), D, B(bLogitsM), (uint32_t) hp.vocabPadded, hp.softcap);
+    else mmv("m_mv_h_h", Bn, B(bOut), (uint32_t) hp.vocab, D, B(bXin), D, B(bLogitsM), (uint32_t) hp.vocabPadded, hp.softcap);
+    flush(true);
+
+    for (int b = 0; b < Bn; ++b) {
+        Slot & sl = batchSlots[sids[b]];
+        sl.convCur = 1 - sl.convCur;
+        sl.seq.push_back(toks[b]);
+        sl.hiWater = std::max(sl.hiWater, (int) sl.seq.size());
+    }
+}
+
+void EngineImpl::step_batch(const int * sids, const int32_t * toks, int n) {
+    if (n <= 0) return;
+    if (n == 1) {
+        select_slot(sids[0]);
+        append(toks[0]);
+        return;
+    }
+    if (n > MINI_MAX) throw std::runtime_error("engine: batch size exceeds MINI_MAX");
+    @autoreleasepool {
+        touch_use();
+        for (int i = 0; i < n; ++i) {
+            const int s = sids[i];
+            const bool need = (s == activeSlot) ? (convPending || specN != 0)
+                                                : (batchSlots[s].convPending || batchSlots[s].specN != 0);
+            if (need) settle_slot(s);
+        }
+        save_active_to_slot(activeSlot);
+        forward_slots_batch(sids, toks, n);
+        load_active_from_slot(activeSlot);
+    }
+}
+
 // ====================================================================================================
 // DSpark draft model
 // ====================================================================================================
@@ -3213,6 +4087,55 @@ void EngineImpl::ds_inject(int N, int pos0) {
         frnnPos[frnnCur + i] = pos0 + n0 + i;
     }
     frnnCur += nf;
+}
+
+// Keep every slot's DSpark context K/V (+ kv8) and Markov f_rnn in sync during batched decode so
+// single-stream DSpark drafting resumes with zero cache invalidation when concurrency drops back to 1.
+void EngineImpl::ds_inject_slots(const int * sids, const int * pos, int Bn) {
+    const uint32_t D = hp.D, DKV = hp.NKV * hp.DH;
+    const uint32_t tapStride = (uint32_t) NB_ * D;
+    float * rp = (float *) bDsRope.contents;
+    for (int b = 0; b < Bn; ++b) ds_fill_rope(rp + (size_t) b * hp.DH, pos[b], 1, hp.DH, dsRopeBase);
+    for (size_t il = 0; il < dsL.size(); ++il) {
+        const DsLayer & L = dsL[il];
+        DsMixArgs ma{(uint32_t) Bn, tapStride, 0, dsEps, L.mix[0], L.mix[1], L.mix[2], L.mix[3]};
+        groups("ds_mix_norm", ma, {B(bTaps), B(L.small, 2 * D * 4), B(bDsX), B(bDsX)}, Bn, 1, 768);
+        mmv("m_mv_h_h", Bn, B(L.wkc), DKV, D, B(bDsX), D, B(bDsP), 2 * DKV);
+        par();
+        mmv("m_mv_h_h", Bn, B(L.wvc), DKV, D, B(bDsX), D, B(bDsP, DKV * 4), 2 * DKV);
+        for (int b = 0; b < Bn; ++b) {
+            Slot & sl = batchSlots[sids[b]];
+            DsPrepArgs pa{1, 2 * DKV, 0, 0, DKV, (uint32_t) hp.NH, (uint32_t) pos[b], 1.0f, dsEps, 0, 0, 0};
+            if (b > 0) par();
+            groups("ds_prep", pa,
+                   {B(bDsP, (size_t) b * 2 * DKV * 4), B(L.small), B(L.small, (3 * D + 2 * hp.DH) * 4),
+                    B(bDsRope, (size_t) b * hp.DH * 4), B(bDsX), B(sl.dsK[il]), B(sl.dsV[il])},
+                   2 * hp.NKV, 1, 32);
+        }
+        if (opt.kv8 && !dsSwa[il]) {
+            for (int b = 0; b < Bn; ++b) {
+                Slot & sl = batchSlots[sids[b]];
+                KV8Args ka{(uint32_t) pos[b], 1, 0, 0};
+                if (b > 0) par();
+                groups("k_kv_q8", ka, {B(sl.dsK[il]), B(sl.dsK8[il])}, hp.NKV, 1, 32);
+                par();
+                groups("k_kv_q8", ka, {B(sl.dsV[il]), B(sl.dsV8[il])}, hp.NKV, 1, 32);
+            }
+        }
+    }
+    for (int b = 0; b < Bn; ++b) {
+        Slot & sl = batchSlots[sids[b]];
+        if (sl.frnnCur >= FR_SLOTS) sl.frnnCur = 0;
+        DsMixArgs fa{1, tapStride, 1, dsEps, dsMMix[0], dsMMix[1], dsMMix[2], dsMMix[3]};
+        if (b > 0) par();
+        groups("ds_mix_norm", fa,
+               {B(bTaps, (size_t) b * D * 4), B(dsSmall, dsoMCN * 4),
+                B(bDsX, (size_t) b * D * 2), B(sl.bDsFrnn, (size_t) sl.frnnCur * D * 4)},
+               1, 1, 768);
+        for (int k = 0; k < FR_SLOTS; ++k) if (sl.frnnPos[k] == pos[b]) sl.frnnPos[k] = -1;
+        sl.frnnPos[sl.frnnCur] = pos[b];
+        sl.frnnCur++;
+    }
 }
 
 // Draft up to kmax tokens that follow `token` (about to be appended at position pos).  Returns the number
@@ -3776,16 +4699,35 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
 
     MatchInfo act = eval_match(seq, ckpts, true);
     size_t bestCommon = std::min(act.common, tokens.size() - 1);
+    const int extSplitHint = promptSplitHint;
+    promptSplitHint = 0;
+    if (extSplitHint > 0 && (size_t) extSplitHint < tokens.size()) {
+        bestCommon = std::max(bestCommon, (size_t) extSplitHint);
+    }
 
-    // Check stashed sessions for a better prefix match (and track the longest shared prefix across all sessions
-    // so we can automatically pin a checkpoint at shared system-prompt / repo-context boundaries).
+    // Check other allocated GPU slots (read-only prefix fork — works even while another slot is active!)
+    int bestSlot = -1;
+    MatchInfo bestSl;
+    for (int s = 0; s < maxBatchSlots; ++s) {
+        if (s == activeSlot || !batchSlots[s].allocated || batchSlots[s].seq.empty()) continue;
+        MatchInfo sm = eval_match(batchSlots[s].seq, batchSlots[s].ckpts, false);
+        bestCommon = std::max(bestCommon, std::min(sm.common, tokens.size() - 1));
+        const size_t curBest = bestSlot >= 0 ? bestSl.usable : act.usable;
+        const bool curExact = bestSlot >= 0 ? bestSl.exactLogits : act.exactLogits;
+        if (sm.usable > curBest || (sm.usable == curBest && sm.exactLogits && !curExact)) {
+            bestSlot = s;
+            bestSl = sm;
+        }
+    }
+
+    // Check stashed sessions for an even better prefix match
     size_t bestIdx = stash.size();
     MatchInfo bestSt;
     for (size_t i = 0; i < stash.size(); ++i) {
         MatchInfo st = eval_match(stash[i].seq, stash[i].ckpts, false);
         bestCommon = std::max(bestCommon, std::min(st.common, tokens.size() - 1));
-        const size_t curBest = bestIdx < stash.size() ? bestSt.usable : act.usable;
-        const bool curExact = bestIdx < stash.size() ? bestSt.exactLogits : act.exactLogits;
+        const size_t curBest = bestIdx < stash.size() ? bestSt.usable : (bestSlot >= 0 ? bestSl.usable : act.usable);
+        const bool curExact = bestIdx < stash.size() ? bestSt.exactLogits : (bestSlot >= 0 ? bestSl.exactLogits : act.exactLogits);
         if (st.usable > curBest || (st.usable == curBest && st.exactLogits && !curExact)) {
             bestIdx = i;
             bestSt = st;
@@ -3808,6 +4750,16 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
             }
         } else {
             restore_stash(std::move(chosen), (int) tokens.size());
+        }
+        act = eval_match(seq, ckpts, true);
+    } else if (bestSlot >= 0) {
+        if (!seq.empty()) stash_current();
+        if (fork_from_slot(batchSlots[bestSlot], (int) bestSl.usable, (int) tokens.size(), bestSl.exactLogits)) {
+            if (bestSl.exactLogits && seq.size() == tokens.size()) {
+                tm.prompt_cached = (int) seq.size();
+                tm.prompt_ms = (now_s() - t0) * 1e3;
+                return true;
+            }
         }
         act = eval_match(seq, ckpts, true);
     }
@@ -3857,7 +4809,8 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     // If this prompt shares a substantial un-checkpointed prefix (>= 512 tok) with an existing session
     // and has a real diverged suffix (>= 64 tok), split prefill at `bestCommon` to pin a full checkpoint
     // there so subsequent parallel subagents sharing the same prefix get a 100% prefix cache hit.
-    const int splitPos = (bestCommon > start && bestCommon - start >= 512 && tokens.size() - bestCommon >= 64)
+    const size_t minSuffix = extSplitHint > 0 ? 1 : 64;
+    const int splitPos = (bestCommon > start && bestCommon - start >= 512 && tokens.size() - bestCommon >= minSuffix)
                        ? (int) bestCommon : 0;
     // Pre-size full-attention & DSpark KV caches once for the whole prompt (avoids 8K->16K->32K->64K reallocs)
     if (total > 0) ensure_kv((int) tokens.size());
@@ -3870,7 +4823,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         // otherwise single-token decode
         bool noImg = chunk <= MINI_MAX;
         for (int i = 0; i < chunk && noImg; ++i) noImg = !is_image_token(tokens[start + done + i]);
-        const bool viaMini = noImg && chunk >= 2 && bLogitsM != nil;
+        const bool viaMini = noImg && chunk >= 2 && bConvVar != nil;
         const bool viaDecode = noImg && !viaMini;
         const int n = viaMini ? chunk : (viaDecode ? 1 : std::min(NB_, chunk));
         const bool last = done + n == total;
@@ -3992,6 +4945,15 @@ void EngineImpl::append(int32_t token) {
 
 EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     maxStashBytes = stash_budget(opt);
+    {
+        const uint64_t ram = [NSProcessInfo processInfo].physicalMemory;
+        if (opt.low_mem) { maxBatchSlots = 4; ckptMax = 4; }
+        else if (ram >= (96ull << 30)) { maxBatchSlots = 8; ckptMax = 6; }
+        else if (ram >= (64ull << 30)) { maxBatchSlots = 6; ckptMax = 6; }
+        else { maxBatchSlots = 4; ckptMax = 4; }
+        static_assert(EngineOptions::kMaxParallel <= MINI_MAX, "a batched pass holds one token per slot");
+        if (opt.parallel > 0) maxBatchSlots = std::min(opt.parallel, EngineOptions::kMaxParallel);
+    }
     if (getenv("INK_STASH_TTL_S")) stashTtlS = std::max(0.0, atof(getenv("INK_STASH_TTL_S")));
     if (getenv("INK_STASH_STOP_TTL_S")) stashStopTtlS = std::max(0.0, atof(getenv("INK_STASH_STOP_TTL_S")));
     profOn = getenv("INK_PROF") != nullptr;
@@ -4015,9 +4977,13 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     }
     load_hparams(gguf);
     build_library();
-    load_weights(gguf);
-    if (opt.draft > 0 && !opt.draft_model.empty()) ds_load(opt.draft_model);
-    if (!opt.precise && bOut) { flush(true); drop_buf(bOut); bOut = nil; }
+    @autoreleasepool {
+        load_weights(gguf);
+        if (opt.draft > 0 && !opt.draft_model.empty()) ds_load(opt.draft_model);
+        if (!opt.precise && bOut) { flush(true); drop_buf(bOut); bOut = nil; }
+        rset_commit();
+    }
+    weightGpuBytes = (size_t) [dev currentAllocatedSize];
     alloc_state();
     // warm up: build every pipeline and fault in the scratch buffers so the first request is not slow
     {
@@ -4034,9 +5000,11 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             forward_batch(warm.data(), (int) warm.size(), 0, true);
             seq = warm;
             for (int i = 0; i < 3; ++i) { decode_token(warm[i], (int) seq.size()); seq.push_back(warm[i]); }
-            if (opt.draft > 0) {
-                const int maxN = std::min(opt.draft + 1, MINI_MAX);
-                // Pre-compile FC_NJ pipelines for every pass length 2..maxN so generation never pays JIT stalls
+            const int maxN = std::min(std::max(opt.draft > 0 ? opt.draft + 1 : 0, maxBatchSlots), MINI_MAX);
+            if (maxN >= 2) {
+                // Pre-compile FC_NJ pipelines for every pass / batch length 2..maxN so generation never pays JIT stalls
+                pipe("d_attn_merge_h");
+                pipe("d_conv_res");
                 pipe_fc("m_mv_h_h", 0, 0, 0, 1);
                 for (int nj = 2; nj <= maxN; ++nj) {
                     if (opt.fast && !opt.precise) pipe_fc("m_mv_n4_h", 0, 0, 0, (uint32_t) nj);
@@ -4049,7 +5017,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
                     int32_t dt[MINI_MAX]; float dp[MINI_MAX];
                     ds_draft(warm[0], (int) seq.size(), std::min(opt.draft, dsBlock - 1), dt, dp);
                 }
-                forward_mini(warm.data(), maxN, (int) seq.size());
+                if (opt.draft > 0) forward_mini(warm.data(), std::min(opt.draft + 1, MINI_MAX), (int) seq.size());
             }
         }
         reset();

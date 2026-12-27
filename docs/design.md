@@ -76,16 +76,16 @@ Memory is the process footprint after 2.4K-token requests, without a draft model
 - **Every expert tensor is stored once,** in the packed form that generation reads. On top of that the default
   keeps 8-bit copies of the experts of the 12 blocks that run three times per token (12 GB).
 - **The draft model** adds 1–2 GB at short context and 3–4 GB at 100K tokens.
-- **Conversations set aside** come on top: up to 32 GB on a 128 GB Mac
-  ([limits](#several-conversations)).
+- **More conversations** come on top: about 1.5 GB for each further one on the GPU, however short, and up to 32 GB for those set aside on a 128 GB Mac
+  ([limits](#several-conversations)). With `--low-mem`, four short ones took UD-Q4_K_XL to 27 GB.
 - The server warns at start-up when the Mac has less than 48 GB and neither `--low-mem` nor
   `--precise` was given, or less than 28 GB in any mode.
 
 ## Running the server
 
 Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
-`/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. Requests take
-turns ([details](#several-conversations)). Each request is logged with its prompt and generation speed.
+`/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. Up to eight requests are
+answered together ([details](#several-conversations)). Each request is logged with its prompt and generation speed.
 
 The server listens on localhost only by default. `--api-key` adds a bearer-token check, but it
 is a plain HTTP server meant for local use: put it behind a proxy before exposing it to a network.
@@ -247,36 +247,79 @@ GGUF and measured smaller than the difference between llama.cpp's own Metal and 
 
 ## Several conversations
 
-The engine holds one active conversation. Requests wait in a first-come, first-served queue; one whose client goes away leaves it.
+The engine has up to eight slots on the GPU, each with its own conversation: attention caches, convolution state, checkpoints and the
+draft model's caches. `-np N` sets their number, 1 to 8; `auto`, the default, is 8 on Macs with 96 GB of memory or more, 6 with 64 GB, and 4 below that or with
+`--low-mem`. Requests beyond that wait in a first-come, first-served queue; one whose client goes away leaves it. One thread runs the engine.
 
-- **Taking turns.** When another request is waiting, an answer that has run for at least 512 tokens and 6 seconds
-  in its turn saves a checkpoint with its next-token logits, goes to the back of the queue and later resumes from
-  it without evaluating anything again. Prompt processing is not interrupted, so a long new prompt still holds the others up.
-  Reported generation speed leaves out the time spent waiting.
-- **Conversations set aside.** When a request does not continue the active conversation, that one is kept: at most eight,
-  within a memory limit of 32 GB on Macs with 128 GB of memory, 20 GB with 96 GB, 12 GB with 64 GB, 6 GB below that and 3 GB with `--low-mem`. With the draft model one takes 1.4 GB at 12K tokens and 3.3 GB at 62K. Over the limit, conversations whose last answer
-  ended normally go first, then the least recently used. One that is larger than the limit by itself is not kept.
-- **Expiry.** A conversation set aside is dropped after 5 minutes without use. `INK_STASH_TTL_S` sets that for
-  conversations whose last answer ended in a tool call or at the token limit, `INK_STASH_STOP_TTL_S` for those that
-  ended normally; 0 turns it off. The active conversation does not expire.
+- **Generating together.** With one request running, generation works as described [below](#how-it-works), with drafting. With two or more, each
+  pass evaluates one token of every running answer, without drafting. The weights are read once per pass for all of them, which is
+  where the gain comes from. The draft model's caches are kept up to date, so drafting resumes when one request is left.
+- **Prompts** are processed one at a time, ahead of generation. Running answers pause meanwhile, and several waiting prompts
+  are processed one after the other before they go on.
+- **Choosing a slot.** A request that continues an idle conversation uses its slot as it is. Otherwise it gets an empty slot, or
+  the slot of an idle conversation, which is then set aside: first of those whose last answer ended normally, then the
+  least recently used. At most eight are set aside, within 32 GB on Macs with 128 GB of memory, 20 GB with 96 GB, 12 GB with 64 GB,
+  6 GB below that and 3 GB with `--low-mem`. Conversations in the slots do not count towards this limit.
+- **Memory of a slot.** The caches of the sliding-window layers have a fixed size, about 1.3 GB per slot, so a short conversation takes about 1.5 GB.
+- **Expiry.** A conversation is dropped after some time without use, in a slot or set aside, the latest one included: 2 minutes when its last
+  answer ended normally (`INK_STASH_STOP_TTL_S`, in seconds), so that finished subagents free their memory soon, and 5 minutes when it ended in a tool
+  call or at the token limit (`INK_STASH_TTL_S`). 0 turns either off. The server cannot tell a subagent from a chat waiting for its user.
 - **Shared beginnings.** A request that branches off a cached conversation gets a copy of the shared part, and the original stays
-  as it is. When a new prompt shares at least 512 tokens with a cached conversation beyond the last checkpoint, a
+  as it is. When a new prompt shares at least 512 tokens with a cached or waiting one beyond the last checkpoint, a
   checkpoint is made where they part, so the requests after it can start there.
+- **Status line.** While it is working, the server prints speeds, running requests and memory use every 3 seconds;
+  `INK_STATS_INTERVAL_S` changes that, 0 turns it off.
 
-Measured on 2026-12-26 with Q4_K_XL:
+Measured on 2026-12-27. Distinct 2.6K-token prompts sent at once, 300 greedy tokens each, all answers added up, two runs each (v0.5.0: one).
+"Generation" leaves out the time the prompts took:
+
+| | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---|---|---|---|
+| UD-Q4_K_XL, generation | 90 tok/s | 118–119 | 150–153 | 167–179 |
+| UD-Q4_K_XL with the draft model, generation | 83–94 tok/s | 107–113 | 139–143 | 169–170 |
+| UD-Q8_K_XL, generation | | | 132–143 | 154–155 |
+| UD-Q2_K_XL, generation | | | 141–153 | 160 |
+| UD-Q4_K_XL, with prompts | 77–79 tok/s | 96–99 | 117–121 | 127–136 |
+| v0.5.0 (one after the other), with prompts | 78 tok/s | | 78 | 78 |
+
+Against llama.cpp (`llama-server -np 8 -c 65536`, build of 2026-12-19, all layers on the GPU), similar requests streamed to both. This counts the
+tokens that arrive while all requests are generating; the last column is all answers divided by the time for the whole set, prompts included. Two
+runs each, one with the draft model:
+
+| File | Server | 8 requests | 8 requests, with prompts |
+|---|---|---|---|
+| UD-Q8_K_XL | default | 156–158 tok/s | 115–117 |
+| | `--fast` | 163 tok/s | 121–123 |
+| | llama.cpp | 119–122 tok/s | 49–50 |
+| UD-Q4_K_XL | default | 165–166 tok/s | 123–125 |
+| | `--fast` | 160–161 tok/s | 119 |
+| | llama.cpp | 120–122 tok/s | 46–47 |
+| | llama.cpp, `draft-dspark` | 90 tok/s | 44 |
+| UD-Q2_K_XL | default | 158 tok/s | 118–120 |
+| | `--fast` | 159–160 tok/s | 120–121 |
+| | llama.cpp | 128–129 tok/s | 50 |
+
+Do not pass `-fa on` to llama.cpp with this model: it has no Metal version of flash attention for it, runs that part on the CPU and drops to 19 tok/s for one request.
+
+With UD-Q4_K_XL, no draft model unless noted:
 
 | | Result |
 |---|---|
-| 2,200-token answer (no draft model) with three short requests during it | same text as alone; 89 instead of 95 tok/s; resumed in 7–18 ms |
-| Those short requests, from sending to complete answer | 5–6 s |
+| Single request | same tokens and probabilities as v0.5.0 |
+| Eight answers generated together, against each alone | same first 4–235 of 300 tokens, then another near-tie; log-probabilities up to there differ by at most 0.013 on average, as they do with the draft model |
+| The same with four 13.5K-token prompts | 0.001–0.007; with `--precise` 0.003–0.011 |
+| 2,200-token answer with three short requests during it | 87 instead of 93 tok/s |
+| Those short requests, from sending to complete answer | 1.4–1.9 s (v0.5.0: 5–6 s) |
+| Pause of a running answer while a 41K-token prompt is processed | 11 s |
 | Four subagents at once with 12K tokens in common, first turn | 12,453, 4,283, 499 and 514 tokens evaluated |
-| Their second turn | 15–170 tokens evaluated, 0.1–0.2 s each |
-| Return to a 60K-token conversation after an unrelated request | 0.1–0.2 s (17 s to evaluate it) |
-| Memory with four 60K-token conversations (draft model) | 34 GB at start, 49 GB with all four, 41 GB after 5 minutes without requests |
+| Their second turn | 15–173 tokens evaluated, 0.1–0.2 s each |
+| Return to a 60K-token conversation after an unrelated request | 0.1 s (16 s to evaluate it) |
+| Edit in the middle of a 41K-token conversation whose answer had finished | all of it evaluated again, 12.0 s (v0.5.0: 24,821 tokens, 5.9 s) |
+| Memory after eight short conversations and more set aside | 48 GB, 50 GB with the draft model (v0.5.0: 37 and 38 GB) |
 
 ## Limitations in detail
 
-- One model architecture; requests take turns instead of running in parallel. Text and images only: no audio or video.
+- One model architecture; answers are generated together, prompts are processed one at a time. Text and images only: no audio or video.
 - Images must be sent inline (base64); remote URLs are refused. EXIF rotation is not applied.
   Very large settings of `--image-max-tokens` are slow to encode (4 s for 4,000 tokens).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
@@ -284,7 +327,9 @@ Measured on 2026-12-26 with Q4_K_XL:
   ([details](#the-three-ways-to-process-a-prompt)), and default generation uses 8-bit copies
   of the tensors a file stores as 16-bit; `--precise` turns both off. The 8-bit attention cache
   (`--no-kv8` turns it off) and `--fast` are approximations. Drafted generation matches non-drafted generation only to rounding noise,
-  though its sampling distribution is the same.
+  though its sampling distribution is the same. The same goes for answers generated together.
+- An edit in the middle of a conversation re-processes from the nearest earlier checkpoint. After an answer that ended normally few are left, so
+  such an edit often re-processes everything.
 - The older `dspark-Inkling-2-Mini-BF16.gguf` draft model layout is rejected.
 
 ## How it works
