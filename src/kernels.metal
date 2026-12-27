@@ -1765,6 +1765,32 @@ kernel void d_attn_merge(constant DMergeArgs & a, device const float * in, devic
     }
 }
 
+// Same final merge as d_attn_merge, writing half4 into bO for batched multi-slot wo mat-vec.
+kernel void d_attn_merge_h(constant DMergeArgs & a, device const float * in, device const float * P,
+                           device half * O, uint3 tg [[threadgroup_position_in_grid]], ushort tis [[thread_index_in_threadgroup]]) {
+    threadgroup float fw[SW];
+    const uint h = tg.y;
+    const uint cnt = min((uint) SW, a.nIn);
+    device const float * src = in + (ulong) h * a.nIn * PSZ;
+    const bool valid = tis < cnt;
+    const float mc = valid ? src[(ulong) tis * PSZ] : -1e30f;
+    const float Sc = valid ? src[(ulong) tis * PSZ + 1] : 0.0f;
+    const float sink = P[a.sinkCol + h];
+    const float M = max(simd_max(mc), sink);
+    const float f = valid ? exp(mc - M) : 0.0f;
+    const float S = simd_sum(f * Sc) + exp(sink - M);
+    fw[tis] = f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 acc = 0;
+    for (uint c = 0; c < cnt; ++c) {
+        device const float * p = src + (ulong) c * PSZ + 4 + tis * 4;
+        acc += fw[c] * float4(p[0], p[1], p[2], p[3]);
+    }
+    const uint o = h * DH + tis * 4;
+    const float4 g = float4(P[a.gateCol + o], P[a.gateCol + o + 1], P[a.gateCol + o + 2], P[a.gateCol + o + 3]);
+    *(device half4 *) (O + o) = half4(acc / S / (1.0f + exp(-g)));
+}
+
 // shared epilogue: causal short conv with state shift + residual, for output channel r with value y
 struct DOutArgs { uint goff; uint mode; float invs; uint stStride; };
 
@@ -1777,6 +1803,14 @@ static inline void conv_epilogue(const uint r, const float y, constant DOutArgs 
     stOut[a.goff + r] = s1;
     stOut[a.stStride + a.goff + r] = s2;
     stOut[2 * a.stStride + a.goff + r] = y;
+}
+
+// Fused single-token conv + residual + state shift (used per slot in batched decode)
+kernel void d_conv_res(constant DOutArgs & a, device const float * X, device const float * convw,
+                       device const float * stIn, device float * stOut, device float * cur,
+                       uint r [[thread_position_in_grid]]) {
+    if (r >= D) return;
+    conv_epilogue(r, X[r], a, convw, stIn, stOut, cur);
 }
 
 // attention output projection (FP16, K = DQ) + conv + residual; one SIMD group per row

@@ -49,6 +49,10 @@ void usage(const char * prog, const std::string & default_model) {
            "  --port N         port to listen on, 0 = any free port (default: 8080)\n"
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
+           "  -np N, --parallel N\n"
+           "                   requests answered at the same time, 1-8, or auto (default: auto = 8 with 96 GB of\n"
+           "                   memory or more, 6 with 64 GB, 4 below that or with --low-mem).  Further requests\n"
+           "                   wait in line; each conversation held takes memory\n"
            "  --precise        16-bit arithmetic for prompts and the file's own weights for generation, instead of\n"
            "                   8-bit copies: both 20-30%% slower, 14-25 GB of memory.  Implies --no-kv8 unless\n"
            "                   --kv8 is given\n"
@@ -137,6 +141,14 @@ int main(int argc, char ** argv) {
             int_value(eopt.max_ctx, 1);
         } else if (arg == "--batch" || arg == "-b") {
             int_value(eopt.batch, 1);
+        } else if (arg == "--parallel" || arg == "-np" || arg == "--np") {
+            const std::string v = value();
+            if (v == "auto" || v == "-1") {
+                eopt.parallel = 0;
+            } else if (!parse_int(v.c_str(), eopt.parallel) || eopt.parallel < 1 || eopt.parallel > ink::EngineOptions::kMaxParallel) {
+                fprintf(stderr, "error: %s must be auto or 1-%d\n", arg.c_str(), ink::EngineOptions::kMaxParallel);
+                return 2;
+            }
         } else if (arg == "--keep-wired") {
             int_value(eopt.keep_wired_s, 0);
         } else if (arg == "--keep-warm") {
@@ -247,7 +259,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         }
-        fprintf(stderr, "model ready: vocab %d, context %d tokens%s\n", engine->n_vocab(), engine->max_ctx(), vision ? ", image input on" : "");
+        fprintf(stderr, "model ready: vocab %d, context %d tokens, up to %d requests at once%s\n", engine->n_vocab(), engine->max_ctx(), engine->max_slots(), vision ? ", image input on" : "");
         return ink::run_server(*engine, tokenizer, gguf, sopt, vision.get());
     } catch (const std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
